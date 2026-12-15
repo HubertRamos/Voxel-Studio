@@ -1,0 +1,6 @@
+{
+  "name": "MYTHFORGE VOXEL STUDIO",
+  "description": "Editor profissional de modelagem 3D baseada em voxels volumétricos reais para criação de ativos do MYTHFORGE FRONTIER.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

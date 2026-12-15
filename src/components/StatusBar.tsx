@@ -1,0 +1,115 @@
+import React from 'react';
+import type { SpatialUnitConfig, ToolId } from '../types/voxel';
+import type { ViewportHitInfo } from '../viewport/VoxelViewportEngine';
+import { formatCm, type BlockMap } from '../voxel/voxelStore';
+
+interface StatusBarProps {
+  blockCount: number;
+  totalUnitVolume: number;
+  spatialUnit: SpatialUnitConfig;
+  activeTool: ToolId;
+  symmetryX: boolean;
+  hoverHit: ViewportHitInfo | null;
+  blockMap: BlockMap;
+  statusMessage: string | null;
+  errorMessage: string | null;
+}
+
+const TOOL_LABELS: Record<ToolId, string> = {
+  build: 'Construir',
+  erase: 'Apagar',
+  select: 'Selecionar',
+  paint: 'Pintar',
+  eyedropper: 'Conta-gotas',
+  move: 'Mover',
+  resize: 'Redimensionar',
+  subdivide: 'Subdividir',
+  merge: 'Unir',
+  duplicate: 'Duplicar',
+  mirror: 'Espelhar',
+};
+
+export const StatusBar: React.FC<StatusBarProps> = ({
+  blockCount,
+  totalUnitVolume,
+  spatialUnit,
+  activeTool,
+  symmetryX,
+  hoverHit,
+  blockMap,
+  statusMessage,
+  errorMessage,
+}) => {
+  const hoveredBlock = hoverHit?.blockId ? blockMap.get(hoverHit.blockId) : null;
+
+  return (
+    <footer className="h-8 shrink-0 bg-[#14171f] border-t border-[#252b38] px-3 flex items-center justify-between gap-4 text-xs text-slate-300 select-none">
+      <div className="flex items-center gap-3 min-w-0">
+        <span data-testid="status-voxel-count" className="font-mono-tabular whitespace-nowrap">
+          Blocos: <strong className="text-slate-100">{blockCount}</strong> ({totalUnitVolume} u³)
+        </span>
+
+        <span className="text-slate-600" aria-hidden="true">
+          ·
+        </span>
+
+        <span className="font-mono-tabular text-slate-400 whitespace-nowrap">
+          1 u = {spatialUnit.label}
+        </span>
+
+        <span className="text-slate-600" aria-hidden="true">
+          ·
+        </span>
+
+        <span data-testid="status-active-tool" className="whitespace-nowrap">
+          Ferramenta:{' '}
+          <strong className="text-amber-300">{TOOL_LABELS[activeTool]}</strong>
+        </span>
+
+        <span className="text-slate-600" aria-hidden="true">
+          ·
+        </span>
+
+        <span data-testid="status-symmetry" className="whitespace-nowrap">
+          Simetria X:{' '}
+          <strong className={symmetryX ? 'text-amber-300' : 'text-slate-400'}>
+            {symmetryX ? 'Ativa' : 'Inativa'}
+          </strong>
+        </span>
+
+        {hoverHit && (
+          <>
+            <span className="text-slate-600" aria-hidden="true">
+              ·
+            </span>
+            <span className="font-mono-tabular text-slate-400 whitespace-nowrap">
+              Cursor: ({hoverHit.hitCell.x}, {hoverHit.hitCell.y}, {hoverHit.hitCell.z})
+              {hoveredBlock
+                ? ` · Bloco ${hoveredBlock.w}×${hoveredBlock.h}×${hoveredBlock.d} (${formatCm(
+                    hoveredBlock.w,
+                    spatialUnit.baseUnitCm,
+                  )} × ${formatCm(hoveredBlock.h, spatialUnit.baseUnitCm)} × ${formatCm(
+                    hoveredBlock.d,
+                    spatialUnit.baseUnitCm,
+                  )})`
+                : ''}
+            </span>
+          </>
+        )}
+      </div>
+
+      <div className="min-w-0 truncate text-right">
+        {errorMessage && (
+          <span role="alert" data-testid="status-error" className="text-red-400 font-medium">
+            {errorMessage}
+          </span>
+        )}
+        {!errorMessage && statusMessage && (
+          <span role="status" data-testid="status-message" className="text-emerald-400 font-medium">
+            {statusMessage}
+          </span>
+        )}
+      </div>
+    </footer>
+  );
+};
