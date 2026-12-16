@@ -255,11 +255,11 @@ export const TutorialGuidePanel: React.FC<TutorialGuidePanelProps> = ({
           >
             <div className="flex items-center gap-2 font-semibold text-emerald-300">
               <Trophy className="w-4 h-4 shrink-0" />
-              <span>Parabéns! Você criou seu primeiro personagem Humanoid!</span>
+              <span>Parabéns! Tutorial concluído: {tutorial.title}</span>
             </div>
             <p className="text-emerald-200/90 leading-relaxed">
-              Seu arquivo .mfs preserva blocos, dimensões, materiais, partes independentes,
-              articulações e pivôs. Continue modelando ou reinicie quando quiser praticar.
+              Você completou todas as etapas práticas no editor. Continue criando livremente,
+              explore outros tutoriais na Central de Aprendizagem ou reinicie quando quiser praticar.
             </p>
           </div>
         )}

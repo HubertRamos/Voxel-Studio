@@ -1,6 +1,8 @@
 import type {
+  BlockSize,
   EntityComponent,
   EntityTemplateId,
+  PaintMode,
   StudioMode,
   ToolId,
   WorkspaceMode,
@@ -13,18 +15,27 @@ export type TutorialActionEventType =
   | 'hovered_skeleton_part'
   | 'selected_component'
   | 'built_voxel'
+  | 'changed_build_size'
+  | 'resized_block'
+  | 'selected_color'
   | 'painted_or_material'
+  | 'painted_face'
+  | 'painted_cell'
   | 'toggled_visibility'
   | 'framed_or_camera'
   | 'moved_joint'
   | 'reset_pose'
   | 'saved_local'
-  | 'exported_mfs';
+  | 'exported_mfs'
+  | 'exported_glb'
+  | 'opened_export_modal'
+  | 'created_group';
 
 export interface TutorialActionEvent {
   type: TutorialActionEventType;
   componentId?: string | null;
   groupId?: string | null;
+  paintMode?: PaintMode;
 }
 
 export interface TutorialVerificationSnapshot {
@@ -32,6 +43,9 @@ export interface TutorialVerificationSnapshot {
   entityType: EntityTemplateId | null;
   workspaceMode: WorkspaceMode;
   activeTool: ToolId;
+  paintMode?: PaintMode;
+  buildSize?: BlockSize;
+  selectedIds?: string[];
   components: EntityComponent[];
   selectedComponentId: string | null;
   isolatedComponentId: string | null;
@@ -70,7 +84,27 @@ export interface TutorialStepEvaluation {
   skeletonSecondaryIds?: string[];
   /** Optional hint to automatically open the right inspector tab when needed, never altering scene geometry */
   suggestedInspectorTab?: 'selection' | 'entity' | 'groups' | 'asset' | null;
+  /** Optional hint to align the left workflow category without blocking normal usage */
+  suggestedCategory?: 'modeling' | 'paint' | 'anatomy' | 'scene' | 'files' | null;
 }
+
+export type StepIllustrationKind =
+  | 'create_humanoid'
+  | 'skeleton_anatomy'
+  | 'select_part'
+  | 'build_voxels'
+  | 'hide_show_parts'
+  | 'multi_part'
+  | 'paint_materials'
+  | 'assemble_view'
+  | 'test_joints'
+  | 'save_mfs'
+  | 'joint_concept'
+  | 'pivot_concept'
+  | 'part_selection'
+  | 'visibility_concept'
+  | 'voxel_vs_block'
+  | 'symmetry_concept';
 
 export interface TutorialStepDefinition {
   id: string;
@@ -80,17 +114,7 @@ export interface TutorialStepDefinition {
   explanation: string;
   instruction: string;
   tip: string;
-  illustrationId:
-    | 'create_humanoid'
-    | 'skeleton_anatomy'
-    | 'select_part'
-    | 'build_voxels'
-    | 'hide_show_parts'
-    | 'multi_part'
-    | 'paint_materials'
-    | 'assemble_view'
-    | 'test_joints'
-    | 'save_mfs';
+  illustrationId: StepIllustrationKind;
   uiTargetHint: string;
   evaluate: (snapshot: TutorialVerificationSnapshot) => TutorialStepEvaluation;
 }
@@ -99,7 +123,13 @@ export interface TutorialDefinition {
   id: string;
   title: string;
   subtitle: string;
-  category: 'Primeiros Passos' | 'Entity Studio · Humanoid' | 'Acabamento & Exportação';
+  category:
+    | 'Primeiros Passos'
+    | 'Fundamentos da Modelagem'
+    | 'Pintura e Materiais'
+    | 'Entity Studio · Humanoid'
+    | 'Acabamento & Exportação';
+  moduleId?: LearningModuleId;
   estimatedMinutes: number;
   beginnerFriendly: boolean;
   steps: TutorialStepDefinition[];
@@ -115,6 +145,43 @@ export interface TutorialPersistedState {
   exploredPartIdsByStep: Record<string, string[]>;
   finishedTutorials: string[];
   updatedAt: string;
+}
+
+export type LearningModuleId =
+  | 'mod_1_primeiros_passos'
+  | 'mod_2_modelagem'
+  | 'mod_3_pintura_materiais'
+  | 'mod_4_personagens'
+  | 'mod_5_organizacao'
+  | 'mod_6_importacao_exportacao';
+
+export interface LearningModuleDefinition {
+  id: LearningModuleId;
+  number: number;
+  title: string;
+  subtitle: string;
+  recommendedTutorialId?: string;
+}
+
+export interface LearningArticle {
+  id: string;
+  moduleId: LearningModuleId;
+  title: string;
+  question: string;
+  summary: string;
+  content: string;
+  steps: string[];
+  practicalTip: string;
+  whereInEditor: string;
+  keywords: string[];
+  durationLabel: string;
+  illustrationId: StepIllustrationKind;
+  relatedTutorialId?: string;
+}
+
+export interface LearningSearchResult {
+  articles: LearningArticle[];
+  tutorials: TutorialDefinition[];
 }
 
 export interface LearningCatalogItem {

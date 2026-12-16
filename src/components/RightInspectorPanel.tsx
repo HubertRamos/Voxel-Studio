@@ -14,6 +14,8 @@ import {
   Grid2x2,
   Lock,
   PaintBucket,
+  PanelRightClose,
+  PanelRightOpen,
   RotateCcw,
   Sparkles,
   SplitSquareHorizontal,
@@ -21,6 +23,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
+import type { ExperienceMode } from '../ui/workspacePreferences';
 import type {
   AnchorKind,
   AssetAnalysisResult,
@@ -235,6 +238,12 @@ interface RightInspectorPanelProps {
   analysisError: string | null;
   onAnalyzeModel: () => void;
   suggestedTab?: InspectorTab | null;
+  requestedTab?: { tab: InspectorTab; nonce: number } | null;
+  panelOpen?: boolean;
+  onTogglePanelOpen?: () => void;
+  panelWidth?: number;
+  swapSidePanels?: boolean;
+  experienceMode?: ExperienceMode;
 }
 
 const FACE_ACTIONS: Array<{ label: string; normal: VoxelCoord }> = [
@@ -396,6 +405,12 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   analysisError,
   onAnalyzeModel,
   suggestedTab = null,
+  requestedTab = null,
+  panelOpen = true,
+  onTogglePanelOpen,
+  panelWidth = 312,
+  swapSidePanels = false,
+  experienceMode = 'beginner',
 }) => {
   const [activeTab, setActiveTab] = useState<InspectorTab>('selection');
   const [newGroupName, setNewGroupName] = useState('');
@@ -415,6 +430,12 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
       setActiveTab(suggestedTab);
     }
   }, [suggestedTab]);
+
+  useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab.tab);
+    }
+  }, [requestedTab]);
 
   const categories = listAssetCategories();
   const activeCategory = getAssetCategory(assetType);
@@ -557,11 +578,88 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
     );
   };
 
+  const borderEdgeClass = swapSidePanels
+    ? 'border-r border-[#252b38]'
+    : 'border-l border-[#252b38]';
+
+  if (!panelOpen) {
+    return (
+      <aside
+        aria-label="Inspetor recolhido"
+        data-testid="right-inspector-collapsed"
+        className={`w-9 shrink-0 bg-[#11141a] ${borderEdgeClass} flex flex-col items-center py-2.5 gap-3 select-none`}
+      >
+        {onTogglePanelOpen && (
+          <button
+            type="button"
+            data-testid="btn-expand-right-panel"
+            onClick={onTogglePanelOpen}
+            title="Expandir Inspetor"
+            aria-label="Expandir Inspetor"
+            className="w-7 h-7 rounded flex items-center justify-center text-slate-400 hover:text-amber-300 hover:bg-[#1e2432] transition-colors"
+          >
+            <PanelRightOpen className="w-4 h-4" />
+          </button>
+        )}
+        <div
+          className="text-[10px] font-semibold tracking-wider uppercase text-slate-500"
+          style={{ writingMode: 'vertical-rl' }}
+        >
+          Inspetor
+        </div>
+        {selectedIds.length > 0 && (
+          <div
+            title={`${selectedIds.length} bloco(s) selecionado(s)`}
+            className="text-[10px] font-mono-tabular text-amber-300"
+          >
+            {selectedIds.length}
+          </div>
+        )}
+      </aside>
+    );
+  }
+
   return (
     <aside
       aria-label="Inspetor de seleção, grupos e ativo"
-      className="w-76 shrink-0 bg-[#14171f] border-l border-[#252b38] flex flex-col overflow-hidden select-none"
+      data-testid="right-inspector-panel"
+      style={{ width: `${panelWidth}px` }}
+      className={`shrink-0 bg-[#14171f] ${borderEdgeClass} flex flex-col overflow-hidden select-none`}
     >
+      {/* Compact Inspector Header */}
+      <div className="px-3 py-1.5 bg-[#0f1218] border-b border-[#222836] flex items-center justify-between gap-2 shrink-0">
+        <div className="min-w-0 flex items-center gap-2">
+          <span className="text-[11px] font-semibold text-slate-200 truncate">
+            Inspetor
+          </span>
+          {experienceMode === 'beginner' && (
+            <span className="text-[10px] text-slate-400 truncate">
+              {activeTab === 'selection'
+                ? selectedIds.length > 0
+                  ? `${selectedIds.length} selecionado(s)`
+                  : 'Propriedades'
+                : activeTab === 'entity'
+                  ? 'Esqueleto e Partes'
+                  : activeTab === 'groups'
+                    ? 'Grupos e Camadas'
+                    : 'Configurações do Ativo'}
+            </span>
+          )}
+        </div>
+        {onTogglePanelOpen && (
+          <button
+            type="button"
+            data-testid="btn-collapse-right-panel"
+            onClick={onTogglePanelOpen}
+            title="Recolher Inspetor para ampliar a viewport 3D"
+            aria-label="Recolher Inspetor"
+            className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-[#1e2432] transition-colors shrink-0"
+          >
+            <PanelRightClose className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
       {/* Inspector Tab Switcher */}
       <div
         role="tablist"
@@ -585,7 +683,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
               aria-selected={isActive}
               data-testid={`inspector-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
-              className={`py-2.5 text-[11px] font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              className={`py-2 text-[11px] font-semibold border-b-2 transition-colors whitespace-nowrap ${
                 isActive
                   ? 'border-amber-500 text-amber-300 bg-[#14171f]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'

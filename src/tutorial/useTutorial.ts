@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getTutorialDefinition, HUMANOID_TUTORIAL } from './humanoidTutorial';
+import { HUMANOID_TUTORIAL } from './humanoidTutorial';
+import { getInteractiveTutorialById } from './interactiveTutorials';
 import type {
   TutorialActionEvent,
   TutorialPersistedState,
@@ -75,7 +76,7 @@ export function saveTutorialState(state: TutorialPersistedState): void {
 
 /**
  * Pure reducer that applies a real editor action event onto the persisted tutorial state
- * for the currently active tutorial step.
+ * for the currently active tutorial step (supports all 8 interactive tutorials).
  */
 export function applyTutorialActionEvent(
   prev: TutorialPersistedState,
@@ -88,7 +89,7 @@ export function applyTutorialActionEvent(
   },
 ): TutorialPersistedState {
   if (!prev.activeTutorialId || !prev.isRunning) return prev;
-  const def = getTutorialDefinition(prev.activeTutorialId);
+  const def = getInteractiveTutorialById(prev.activeTutorialId);
   if (!def) return prev;
   const step = def.steps[prev.currentStepIndex];
   if (!step) return prev;
@@ -117,6 +118,7 @@ export function applyTutorialActionEvent(
   }
 
   switch (step.id) {
+    // --- Humanoid 10-step tutorial ---
     case 'step_create_humanoid': {
       if (event.type === 'created_humanoid') {
         setMilestone('createdHumanoid', true);
@@ -154,7 +156,11 @@ export function applyTutorialActionEvent(
       break;
     }
     case 'step_materials_colors': {
-      if (event.type === 'painted_or_material') {
+      if (
+        event.type === 'painted_or_material' ||
+        event.type === 'painted_face' ||
+        event.type === 'painted_cell'
+      ) {
         setMilestone('paintedOrMaterial', true);
       }
       break;
@@ -187,6 +193,72 @@ export function applyTutorialActionEvent(
       }
       break;
     }
+
+    // --- New focused interactive tutorials ---
+    case 'fb_step_place_block': {
+      if (event.type === 'built_voxel') {
+        setMilestone('builtVoxel', true);
+      }
+      break;
+    }
+    case 'fb_step_select_and_frame': {
+      if (event.type === 'framed_or_camera') {
+        setMilestone('framedOrCamera', true);
+      }
+      break;
+    }
+    case 'dim_step_choose_size': {
+      if (event.type === 'changed_build_size') {
+        setMilestone('changedBuildSize', true);
+      }
+      break;
+    }
+    case 'dim_step_place_or_resize': {
+      if (event.type === 'resized_block') {
+        setMilestone('resizedBlock', true);
+      }
+      break;
+    }
+    case 'pf_step_pick_and_paint': {
+      if (event.type === 'painted_face' || event.type === 'painted_or_material') {
+        setMilestone('paintedFace', true);
+        setMilestone('paintedOrMaterial', true);
+      }
+      break;
+    }
+    case 'pc_step_paint_cells': {
+      if (event.type === 'painted_cell') {
+        setMilestone('paintedCell', true);
+      }
+      break;
+    }
+    case 'sk_step_move_and_reset': {
+      if (event.type === 'moved_joint') {
+        setMilestone('movedJoint', true);
+      }
+      if (event.type === 'reset_pose' && currentMilestones.movedJoint) {
+        setMilestone('resetPose', true);
+      }
+      break;
+    }
+    case 'exp_step_save_local': {
+      if (event.type === 'saved_local') {
+        setMilestone('savedLocal', true);
+      }
+      break;
+    }
+    case 'exp_step_export_mfs_or_glb': {
+      if (event.type === 'exported_mfs') {
+        setMilestone('exportedMfs', true);
+      }
+      if (event.type === 'exported_glb') {
+        setMilestone('exportedGlb', true);
+      }
+      if (event.type === 'opened_export_modal') {
+        setMilestone('openedExportModal', true);
+      }
+      break;
+    }
     default:
       break;
   }
@@ -210,6 +282,9 @@ export interface UseTutorialInputSnapshot {
   entityType: TutorialVerificationSnapshot['entityType'];
   workspaceMode: TutorialVerificationSnapshot['workspaceMode'];
   activeTool: TutorialVerificationSnapshot['activeTool'];
+  paintMode?: TutorialVerificationSnapshot['paintMode'];
+  buildSize?: TutorialVerificationSnapshot['buildSize'];
+  selectedIds?: string[];
   components: TutorialVerificationSnapshot['components'];
   selectedComponentId: string | null;
   isolatedComponentId: string | null;
@@ -222,12 +297,14 @@ export interface UseTutorialInputSnapshot {
   hoveredComponentId: string | null;
 }
 
+export type LearningModalTab = 'modules' | 'tutorials' | 'free';
+
 export function useTutorial(snapshot: UseTutorialInputSnapshot) {
   const [state, setState] = useState<TutorialPersistedState>(() => loadTutorialState());
   const [learningModalVisible, setLearningModalVisible] = useState<boolean>(false);
-  const [learningInitialTab, setLearningInitialTab] = useState<'tutorials' | 'free'>(
-    'tutorials',
-  );
+  const [learningInitialTab, setLearningInitialTab] =
+    useState<LearningModalTab>('modules');
+  const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [selectedFreeConceptId, setSelectedFreeConceptId] = useState<string | null>(
     null,
   );
@@ -241,7 +318,7 @@ export function useTutorial(snapshot: UseTutorialInputSnapshot) {
   }, [state]);
 
   const activeTutorial = useMemo(
-    () => (state.activeTutorialId ? getTutorialDefinition(state.activeTutorialId) : null),
+    () => (state.activeTutorialId ? getInteractiveTutorialById(state.activeTutorialId) : null),
     [state.activeTutorialId],
   );
 
@@ -254,7 +331,7 @@ export function useTutorial(snapshot: UseTutorialInputSnapshot) {
     return activeTutorial.steps[clampedIdx] ?? null;
   }, [activeTutorial, state.currentStepIndex]);
 
-  // Passive state-change observer for Step 5 chest toggle & Step 9 rig_test entry/pose
+  // Passive state-change observer for chest toggle, skeleton hover & rig_test entry/pose
   useEffect(() => {
     if (!state.isRunning || !currentStep) return;
     const chest = snapshot.components.find((c) => c.id === 'hum_chest');
@@ -276,7 +353,7 @@ export function useTutorial(snapshot: UseTutorialInputSnapshot) {
         }
       }
 
-      if (currentStep.id === 'step_test_joints') {
+      if (currentStep.id === 'step_test_joints' || currentStep.id === 'sk_step_move_and_reset') {
         if (snapshot.workspaceMode === 'rig_test' && !nextM.enteredRigTest) {
           nextM.enteredRigTest = true;
           changed = true;
@@ -382,12 +459,11 @@ export function useTutorial(snapshot: UseTutorialInputSnapshot) {
   }, []);
 
   const startTutorial = useCallback((tutorialId = HUMANOID_TUTORIAL.id) => {
-    const def = getTutorialDefinition(tutorialId);
+    const def = getInteractiveTutorialById(tutorialId);
     if (!def) return;
     setBlockedAdvanceHint(null);
     setLearningModalVisible(false);
     setState((prev) => {
-      // If resuming the same unfinished tutorial, keep existing progress
       const isSame = prev.activeTutorialId === tutorialId;
       return {
         ...prev,
@@ -403,21 +479,30 @@ export function useTutorial(snapshot: UseTutorialInputSnapshot) {
   }, []);
 
   const restartTutorial = useCallback((tutorialId = HUMANOID_TUTORIAL.id) => {
-    const def = getTutorialDefinition(tutorialId);
+    const def = getInteractiveTutorialById(tutorialId);
     if (!def) return;
+    const stepIdSet = new Set(def.steps.map((s) => s.id));
     setBlockedAdvanceHint(null);
     setLearningModalVisible(false);
-    setState((prev) => ({
-      activeTutorialId: tutorialId,
-      isRunning: true,
-      isMinimized: false,
-      currentStepIndex: 0,
-      completedStepIds: [],
-      stepMilestones: {},
-      exploredPartIdsByStep: {},
-      finishedTutorials: prev.finishedTutorials.filter((id) => id !== tutorialId),
-      updatedAt: new Date().toISOString(),
-    }));
+    setState((prev) => {
+      const nextMilestones = { ...prev.stepMilestones };
+      const nextExplored = { ...prev.exploredPartIdsByStep };
+      for (const sid of stepIdSet) {
+        delete nextMilestones[sid];
+        delete nextExplored[sid];
+      }
+      return {
+        activeTutorialId: tutorialId,
+        isRunning: true,
+        isMinimized: false,
+        currentStepIndex: 0,
+        completedStepIds: prev.completedStepIds.filter((id) => !stepIdSet.has(id)),
+        stepMilestones: nextMilestones,
+        exploredPartIdsByStep: nextExplored,
+        finishedTutorials: prev.finishedTutorials.filter((id) => id !== tutorialId),
+        updatedAt: new Date().toISOString(),
+      };
+    });
   }, []);
 
   const pauseAndExitTutorial = useCallback(() => {
@@ -485,9 +570,13 @@ export function useTutorial(snapshot: UseTutorialInputSnapshot) {
   }, [currentStep]);
 
   const openLearningCenter = useCallback(
-    (tab: 'tutorials' | 'free' = 'tutorials', conceptId?: string) => {
+    (tab: LearningModalTab = 'modules', targetId?: string) => {
       setLearningInitialTab(tab);
-      if (conceptId) setSelectedFreeConceptId(conceptId);
+      if (tab === 'modules' && targetId) {
+        setSelectedArticleId(targetId);
+      } else if (targetId) {
+        setSelectedFreeConceptId(targetId);
+      }
       setLearningModalVisible(true);
     },
     [],
@@ -515,6 +604,8 @@ export function useTutorial(snapshot: UseTutorialInputSnapshot) {
     setLearningModalVisible,
     learningInitialTab,
     setLearningInitialTab,
+    selectedArticleId,
+    setSelectedArticleId,
     selectedFreeConceptId,
     setSelectedFreeConceptId,
     openLearningCenter,

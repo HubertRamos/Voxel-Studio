@@ -119,8 +119,26 @@ import {
   getMaterialById,
   normalizeHexColor,
   PRESET_PALETTE,
-  pushColorHistory,
 } from '../materials/materials';
+import {
+  addColorToPaletteState,
+  clearRecentColorsState,
+  createFavoriteSetState,
+  createPaletteState,
+  deleteFavoriteSetState,
+  deletePaletteState,
+  duplicatePaletteState,
+  isColorInFavoriteSet,
+  loadColorStudioState,
+  recordRecentColor,
+  removeColorFromPaletteState,
+  renameFavoriteSetState,
+  renamePaletteState,
+  saveColorStudioState,
+  toggleFavoriteColorInSet,
+  updateColorInPaletteState,
+  type ColorStudioState,
+} from '../materials/colorSystem';
 import {
   DEFAULT_FACE_UV,
   normalizeTextureMapId,
@@ -310,11 +328,13 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   const [activeColor, setActiveColor] = useState<string>(PRESET_PALETTE[7].hex);
   const [activeMaterialId, setActiveMaterialId] =
     useState<string>(DEFAULT_MATERIAL_ID);
-  const [colorHistory, setColorHistory] = useState<string[]>([
-    PRESET_PALETTE[7].hex,
-    PRESET_PALETTE[0].hex,
-    PRESET_PALETTE[3].hex,
-  ]);
+  const [colorStudio, setColorStudio] = useState<ColorStudioState>(() =>
+    loadColorStudioState(),
+  );
+
+  useEffect(() => {
+    saveColorStudioState(colorStudio);
+  }, [colorStudio]);
 
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [activeLayerId, setActiveLayerId] = useState<string>('layer_main');
@@ -471,13 +491,159 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         d: next.d ?? prev.d,
       }),
     );
+    emitTutorialEvent({ type: 'changed_build_size' });
+  }, [emitTutorialEvent]);
+
+  const recordColorUsed = useCallback((hex: string) => {
+    setColorStudio((prev) => recordRecentColor(prev, hex));
   }, []);
 
-  const selectColor = useCallback((hex: string) => {
-    const normalized = normalizeHexColor(hex);
-    setActiveColor(normalized);
-    setColorHistory((prev) => pushColorHistory(prev, normalized));
+  const selectColor = useCallback(
+    (hex: string, options?: { fromSwatch?: boolean }) => {
+      const normalized = normalizeHexColor(hex);
+      setActiveColor(normalized);
+      recordColorUsed(normalized);
+      emitTutorialEvent({ type: 'selected_color' });
+      if (options?.fromSwatch && stateRef.current.activeTool === 'eyedropper') {
+        notifyStatus(`Cor ${normalized.toUpperCase()} capturada da amostra.`);
+      }
+    },
+    [emitTutorialEvent, notifyStatus, recordColorUsed],
+  );
+
+  const toggleFavoriteColor = useCallback(
+    (hex: string, setId?: string) => {
+      const normalized = normalizeHexColor(hex);
+      setColorStudio((prev) => {
+        const wasFav = isColorInFavoriteSet(prev, normalized, setId);
+        notifyStatus(
+          wasFav
+            ? `Cor ${normalized.toUpperCase()} removida dos favoritos.`
+            : `Cor ${normalized.toUpperCase()} adicionada aos favoritos.`,
+        );
+        return toggleFavoriteColorInSet(prev, normalized, setId);
+      });
+    },
+    [notifyStatus],
+  );
+
+  const setActiveFavoriteSet = useCallback((setId: string) => {
+    setColorStudio((prev) =>
+      prev.favoriteSets.some((s) => s.id === setId)
+        ? { ...prev, activeFavoriteSetId: setId }
+        : prev,
+    );
   }, []);
+
+  const createFavoriteSet = useCallback(
+    (name: string) => {
+      setColorStudio((prev) => createFavoriteSetState(prev, name));
+      notifyStatus(`Conjunto de favoritos "${name.trim() || 'Novo Conjunto'}" criado.`);
+    },
+    [notifyStatus],
+  );
+
+  const renameFavoriteSet = useCallback(
+    (setId: string, name: string) => {
+      const clean = name.trim();
+      if (!clean) return;
+      setColorStudio((prev) => renameFavoriteSetState(prev, setId, clean));
+      notifyStatus(`Conjunto de favoritos renomeado para "${clean}".`);
+    },
+    [notifyStatus],
+  );
+
+  const deleteFavoriteSet = useCallback(
+    (setId: string) => {
+      setColorStudio((prev) => {
+        if (prev.favoriteSets.length <= 1) return prev;
+        notifyStatus('Conjunto de favoritos excluído.');
+        return deleteFavoriteSetState(prev, setId);
+      });
+    },
+    [notifyStatus],
+  );
+
+  const clearRecentColors = useCallback(() => {
+    setColorStudio((prev) => clearRecentColorsState(prev));
+    notifyStatus('Histórico de cores recentes limpo.');
+  }, [notifyStatus]);
+
+  const setActivePalette = useCallback((paletteId: string) => {
+    setColorStudio((prev) =>
+      prev.palettes.some((p) => p.id === paletteId)
+        ? { ...prev, activePaletteId: paletteId }
+        : prev,
+    );
+  }, []);
+
+  const createPalette = useCallback(
+    (name: string, initialColors?: string[]) => {
+      const clean = name.trim();
+      setColorStudio((prev) =>
+        createPaletteState(prev, clean, initialColors ?? [stateRef.current.activeColor]),
+      );
+      notifyStatus(`Paleta "${clean || 'Minha Paleta'}" criada.`);
+    },
+    [notifyStatus],
+  );
+
+  const renamePalette = useCallback(
+    (paletteId: string, name: string) => {
+      const clean = name.trim();
+      if (!clean) return;
+      setColorStudio((prev) => renamePaletteState(prev, paletteId, clean));
+      notifyStatus(`Paleta renomeada para "${clean}".`);
+    },
+    [notifyStatus],
+  );
+
+  const duplicatePalette = useCallback(
+    (paletteId: string) => {
+      setColorStudio((prev) => duplicatePaletteState(prev, paletteId));
+      notifyStatus('Paleta duplicada.');
+    },
+    [notifyStatus],
+  );
+
+  const deletePalette = useCallback(
+    (paletteId: string) => {
+      setColorStudio((prev) => {
+        if (prev.palettes.length <= 1) return prev;
+        notifyStatus('Paleta excluída.');
+        return deletePaletteState(prev, paletteId);
+      });
+    },
+    [notifyStatus],
+  );
+
+  const addColorToPalette = useCallback(
+    (paletteId: string, hex: string) => {
+      const normalized = normalizeHexColor(hex);
+      setColorStudio((prev) => addColorToPaletteState(prev, paletteId, normalized));
+      notifyStatus(`Cor ${normalized.toUpperCase()} adicionada à paleta.`);
+    },
+    [notifyStatus],
+  );
+
+  const updateColorInPalette = useCallback(
+    (paletteId: string, index: number, hex: string) => {
+      const normalized = normalizeHexColor(hex);
+      setColorStudio((prev) =>
+        updateColorInPaletteState(prev, paletteId, index, normalized),
+      );
+      notifyStatus(`Amostra atualizada para ${normalized.toUpperCase()}.`);
+    },
+    [notifyStatus],
+  );
+
+  const removeColorFromPalette = useCallback(
+    (paletteId: string, index: number) => {
+      setColorStudio((prev) => removeColorFromPaletteState(prev, paletteId, index));
+      notifyStatus('Cor removida da paleta.');
+    },
+    [notifyStatus],
+  );
 
   const commitSceneMutation = useCallback(
     (
@@ -697,7 +863,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             }
           }
 
-          setColorHistory((prev) => pushColorHistory(prev, s.activeColor));
+          recordColorUsed(s.activeColor);
           commitSceneMutation(
             nextMap,
             s.groups,
@@ -977,7 +1143,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           );
 
           if (res.changed) {
-            setColorHistory((prev) => pushColorHistory(prev, s.activeColor));
+            recordColorUsed(s.activeColor);
             commitSceneMutation(
               res.nextMap,
               s.groups,
@@ -992,6 +1158,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             );
             emitTutorialEvent({
               type: 'painted_or_material',
+              componentId: activeComp?.id ?? null,
+              groupId: hitBlock.groupId ?? null,
+            });
+            emitTutorialEvent({
+              type: 'painted_face',
               componentId: activeComp?.id ?? null,
               groupId: hitBlock.groupId ?? null,
             });
@@ -1013,7 +1184,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             guardGroupIds,
           );
           if (res.changed) {
-            setColorHistory((prev) => pushColorHistory(prev, s.activeColor));
+            recordColorUsed(s.activeColor);
             commitSceneMutation(
               res.nextMap,
               s.groups,
@@ -1024,6 +1195,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             notifyStatus(`Pintura aplicada a ${targets.length} face(s).`);
             emitTutorialEvent({
               type: 'painted_or_material',
+              componentId: activeComp?.id ?? null,
+              groupId: hitBlock.groupId ?? null,
+            });
+            emitTutorialEvent({
+              type: 'painted_face',
               componentId: activeComp?.id ?? null,
               groupId: hitBlock.groupId ?? null,
             });
@@ -1041,7 +1217,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           guardGroupIds,
         );
         if (res.changed) {
-          setColorHistory((prev) => pushColorHistory(prev, s.activeColor));
+          recordColorUsed(s.activeColor);
           commitSceneMutation(
             res.nextMap,
             s.groups,
@@ -1056,6 +1232,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           );
           emitTutorialEvent({
             type: 'painted_or_material',
+            componentId: activeComp?.id ?? null,
+            groupId: hitBlock.groupId ?? null,
+          });
+          emitTutorialEvent({
+            type: 'painted_face',
             componentId: activeComp?.id ?? null,
             groupId: hitBlock.groupId ?? null,
           });
@@ -1135,6 +1316,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             s.materials,
             [hitBlock.id],
           );
+          emitTutorialEvent({ type: 'resized_block' });
         } else if (res.reason) {
           notifyError(res.reason);
         }
@@ -1345,6 +1527,9 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       );
       if (res.changed) {
         commitSceneMutation(res.nextMap, groups, layers, materials, effectiveSelectedIds);
+        if (field === 'w' || field === 'h' || field === 'd') {
+          emitTutorialEvent({ type: 'resized_block' });
+        }
       } else if (res.reason) {
         notifyError(res.reason);
       }
@@ -1354,6 +1539,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       blockMap,
       commitSceneMutation,
       effectiveSelectedIds,
+      emitTutorialEvent,
       groups,
       isBlockLocked,
       layers,
@@ -1748,7 +1934,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         activeLayerId,
       );
       if (res.changed) {
-        setColorHistory((prev) => pushColorHistory(prev, activeColor));
+        recordColorUsed(activeColor);
         commitSceneMutation(
           res.nextMap,
           groups,
@@ -1799,7 +1985,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       lockedGroupIds,
     );
     if (res.changed) {
-      setColorHistory((prev) => pushColorHistory(prev, activeColor));
+      recordColorUsed(activeColor);
       commitSceneMutation(res.nextMap, groups, layers, materials, effectiveSelectedIds);
       emitTutorialEvent({ type: 'painted_or_material' });
     }
@@ -2081,11 +2267,13 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       setActiveGroupId(id);
       commitSceneMutation(nextMap, nextGroups, layers, materials, selectedIds);
       notifyStatus(`Grupo "${nextGroup.name}" criado.`);
+      emitTutorialEvent({ type: 'created_group', groupId: id });
     },
     [
       activeLayerId,
       blockMap,
       commitSceneMutation,
+      emitTutorialEvent,
       groups,
       isBlockLocked,
       layers,
@@ -4209,7 +4397,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       );
       if (res.changed) {
         if (patch.color) {
-          setColorHistory((prev) => pushColorHistory(prev, patch.color!));
+          recordColorUsed(patch.color!);
         }
         commitSceneMutation(
           res.nextMap,
@@ -4564,13 +4752,14 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       setAnalysisError(null);
 
       if (subTool === 'brush') {
-        setColorHistory((prev) => pushColorHistory(prev, s.activeColor));
+        recordColorUsed(s.activeColor);
         notifyStatus(
           count > 1
             ? `${count} células pintadas (${s.activeColor.toUpperCase()}).`
             : `Célula pintada (${s.activeColor.toUpperCase()}).`,
         );
         emitTutorialEvent({ type: 'painted_or_material' });
+        emitTutorialEvent({ type: 'painted_cell' });
       } else {
         notifyStatus(
           count > 1
@@ -4603,7 +4792,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       lockedGroupIds,
     );
     if (res.changed) {
-      setColorHistory((prev) => pushColorHistory(prev, activeColor));
+      recordColorUsed(activeColor);
       commitSceneMutation(
         res.nextMap,
         groups,
@@ -4616,6 +4805,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       );
       notifyStatus(`${effectiveSelectedCells.length} célula(s) preenchidas.`);
       emitTutorialEvent({ type: 'painted_or_material' });
+      emitTutorialEvent({ type: 'painted_cell' });
     }
   }, [
     activeColor,
@@ -4853,7 +5043,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       lockedGroupIds,
     );
     if (res.changed) {
-      setColorHistory((prev) => pushColorHistory(prev, activeColor));
+      recordColorUsed(activeColor);
       commitSceneMutation(
         res.nextMap,
         groups,
@@ -5224,12 +5414,14 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       notifyStatus(
         `${filename} exportado (${res.stats.meshCount} malhas, ${res.stats.jointCount} juntas).`,
       );
+      emitTutorialEvent({ type: 'exported_glb' });
       return { stats: res.stats, byteLength: blob.size };
     },
     [
       anchors,
       blockMap,
       components,
+      emitTutorialEvent,
       groups,
       hiddenLayerIds,
       materials,
@@ -5789,12 +5981,27 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     toggleProportionLock: () => setProportionLock((prev) => !prev),
     activeColor,
     selectColor,
+    colorStudio,
+    toggleFavoriteColor,
+    setActiveFavoriteSet,
+    createFavoriteSet,
+    renameFavoriteSet,
+    deleteFavoriteSet,
+    clearRecentColors,
+    setActivePalette,
+    createPalette,
+    renamePalette,
+    duplicatePalette,
+    deletePalette,
+    addColorToPalette,
+    updateColorInPalette,
+    removeColorFromPalette,
     activeMaterialId,
     setActiveMaterialId,
     updateMaterial,
     addCustomMaterial,
     applyMaterialToSelected,
-    colorHistory,
+    colorHistory: colorStudio.recentColors,
     symmetryX,
     toggleSymmetryX: () => setSymmetryX((prev) => !prev),
     selectedIds: effectiveSelectedIds,
