@@ -97,14 +97,22 @@ export const OpenProjectModal: React.FC<OpenProjectModalProps> = ({
               <ul className="max-h-64 overflow-y-auto flex flex-col gap-1.5">
                 {savedProjects.map((record) => {
                   const categoryLabel = getAssetCategory(record.assetType).shortLabel;
+                  const entityInfo = record.data.metadata?.entity;
                   return (
                     <li
                       key={record.projectId}
                       className="flex items-center justify-between gap-2 px-3 py-2 rounded bg-[#1a1f29] border border-[#272f3e]"
                     >
                       <div className="min-w-0">
-                        <div className="text-xs font-semibold text-slate-100 truncate">
-                          {record.projectName}
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-slate-100 truncate">
+                            {record.projectName}
+                          </span>
+                          {entityInfo?.studioMode === 'entity' && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-semibold text-sky-300 shrink-0">
+                              Entity ({entityInfo.components.length})
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-slate-400 font-mono-tabular">
                           {categoryLabel} · {record.voxelCount} blocos ·{' '}

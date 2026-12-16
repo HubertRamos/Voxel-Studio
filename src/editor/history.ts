@@ -1,9 +1,17 @@
-import type { MfsGroup, MfsLayer, MfsMaterial, VoxelBlock } from '../types/voxel';
+import type {
+  EntityComponent,
+  MfsAnchorPoint,
+  MfsGroup,
+  MfsLayer,
+  MfsMaterial,
+  VoxelBlock,
+} from '../types/voxel';
 import {
   createBlockMapFromList,
   serializeBlockMap,
   type BlockMap,
 } from '../voxel/voxelStore';
+import { cloneAnchorPoint, cloneComponent } from '../entity/componentSystem';
 
 export interface HistorySnapshot {
   blocks: VoxelBlock[];
@@ -11,6 +19,8 @@ export interface HistorySnapshot {
   layers: MfsLayer[];
   materials: MfsMaterial[];
   selectedIds: string[];
+  components: EntityComponent[];
+  anchors: MfsAnchorPoint[];
 }
 
 export interface EditorHistory {
@@ -26,6 +36,8 @@ export function createSnapshot(
   layers: MfsLayer[],
   materials: MfsMaterial[],
   selectedIds: string[],
+  components: EntityComponent[] = [],
+  anchors: MfsAnchorPoint[] = [],
 ): HistorySnapshot {
   return {
     blocks: serializeBlockMap(map),
@@ -33,6 +45,8 @@ export function createSnapshot(
     layers: layers.map((l) => ({ ...l })),
     materials: materials.map((m) => ({ ...m })),
     selectedIds: [...selectedIds],
+    components: components.map(cloneComponent),
+    anchors: anchors.map(cloneAnchorPoint),
   };
 }
 
@@ -43,6 +57,8 @@ export function createHistory(
   initialMaterials: MfsMaterial[],
   initialSelectedIds: string[] = [],
   maxEntries = 100,
+  initialComponents: EntityComponent[] = [],
+  initialAnchors: MfsAnchorPoint[] = [],
 ): EditorHistory {
   return {
     past: [],
@@ -52,6 +68,8 @@ export function createHistory(
       initialLayers,
       initialMaterials,
       initialSelectedIds,
+      initialComponents,
+      initialAnchors,
     ),
     future: [],
     maxEntries,
@@ -65,6 +83,8 @@ export function pushHistory(
   nextLayers: MfsLayer[],
   nextMaterials: MfsMaterial[],
   nextSelectedIds: string[],
+  nextComponents: EntityComponent[] = history.present.components,
+  nextAnchors: MfsAnchorPoint[] = history.present.anchors,
 ): EditorHistory {
   const nextSnapshot = createSnapshot(
     nextMap,
@@ -72,6 +92,8 @@ export function pushHistory(
     nextLayers,
     nextMaterials,
     nextSelectedIds,
+    nextComponents,
+    nextAnchors,
   );
   const nextPast = [...history.past, history.present];
   if (nextPast.length > history.maxEntries) {
@@ -92,6 +114,8 @@ export interface HistoryRestoreResult {
   layers: MfsLayer[];
   materials: MfsMaterial[];
   selectedIds: string[];
+  components: EntityComponent[];
+  anchors: MfsAnchorPoint[];
   didChange: boolean;
 }
 
@@ -102,6 +126,8 @@ function hydrateSnapshot(snap: HistorySnapshot): Omit<HistoryRestoreResult, 'his
     layers: snap.layers.map((l) => ({ ...l })),
     materials: snap.materials.map((m) => ({ ...m })),
     selectedIds: [...snap.selectedIds],
+    components: snap.components.map(cloneComponent),
+    anchors: snap.anchors.map(cloneAnchorPoint),
   };
 }
 

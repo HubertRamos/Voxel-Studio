@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Combine,
   Copy,
@@ -15,31 +15,93 @@ import {
   Unlock,
 } from 'lucide-react';
 import type {
+  AnchorKind,
   AssetAnalysisResult,
   AssetCategoryId,
   CategorySpecificData,
+  ComponentKind,
+  EntityComponent,
+  EntityTemplateId,
+  JointAxesConfig,
+  JointRotationLimits,
+  MfsAnchorPoint,
   MfsGroup,
   MfsLayer,
   MfsMaterial,
   MfsTransform,
   ModelBounds,
   SpatialUnitConfig,
+  StudioMode,
   Vector3Tuple,
   VoxelBlock,
   VoxelCoord,
+  WorkspaceMode,
 } from '../types/voxel';
 import {
   getAssetCategory,
   listAssetCategories,
   type AssetCategoryField,
 } from '../assets/registry';
-import { formatCm, MAX_BLOCK_DIM } from '../voxel/voxelStore';
+import { formatCm, MAX_BLOCK_DIM, type BlockMap } from '../voxel/voxelStore';
 import { getMaterialById } from '../materials/materials';
+import type { PoseMap } from '../entity/kinematics';
+import { EntityStudioPanel } from './EntityStudioPanel';
 
-type InspectorTab = 'selection' | 'groups' | 'asset';
+type InspectorTab = 'selection' | 'entity' | 'groups' | 'asset';
 
 interface RightInspectorPanelProps {
   projectName: string;
+  studioMode: StudioMode;
+  entityType: EntityTemplateId | null;
+  activeComponentLabel?: string | null;
+  workspaceMode: WorkspaceMode;
+  onWorkspaceModeChange: (mode: WorkspaceMode) => void;
+  components: EntityComponent[];
+  selectedComponentId: string | null;
+  isolatedComponentId: string | null;
+  blockMap: BlockMap;
+  poseRotations: PoseMap;
+  anchors: MfsAnchorPoint[];
+  selectedAnchorId: string | null;
+  onSelectComponent: (id: string | null) => void;
+  onToggleComponentVisible: (id: string) => void;
+  onSetComponentsVisibility: (ids: string[], visible: boolean) => void;
+  onRestoreAllVisibility: () => void;
+  onToggleComponentLocked: (id: string) => void;
+  onIsolateComponent: (id: string | null) => void;
+  onAddChildComponent: (
+    parentId: string | null,
+    name?: string,
+    kind?: ComponentKind,
+  ) => void;
+  onRenameComponent: (id: string, name: string) => void;
+  onReparentComponent: (id: string, newParentId: string | null) => void;
+  onReorderComponent: (id: string, direction: -1 | 1) => void;
+  onRemoveComponent: (id: string) => void;
+  onSelectComponentBlocks: (id: string) => void;
+  onAssignSelectedToComponent: (id: string) => void;
+  onInsertStarterBlock: (id: string) => void;
+  onDuplicateComponentGeometry: (id: string) => void;
+  onMirrorComponentGeometry: (id: string) => void;
+  onClearComponentGeometry: (id: string) => void;
+  onReplaceComponentFromSelection: (id: string) => void;
+  onUpdateComponentPivot: (id: string, pivot: Vector3Tuple) => void;
+  onUpdateComponentOrientation: (id: string, orientation: Vector3Tuple) => void;
+  onUpdateComponentOffset: (id: string, offset: Vector3Tuple) => void;
+  onUpdateComponentAxes: (id: string, axes: JointAxesConfig) => void;
+  onUpdateComponentLimits: (id: string, limits: JointRotationLimits) => void;
+  onAutoCenterComponentPivot: (id: string) => void;
+  onSetPoseRotation: (id: string, axis: 'x' | 'y' | 'z', deg: number) => void;
+  onResetJointPose: (id: string) => void;
+  onResetAllPoses: () => void;
+  onSelectAnchor: (id: string | null) => void;
+  onAddAnchor: (params?: {
+    label?: string;
+    kind?: AnchorKind;
+    parentComponentId?: string | null;
+  }) => void;
+  onUpdateAnchor: (id: string, patch: Partial<MfsAnchorPoint>) => void;
+  onDeleteAnchor: (id: string) => void;
   assetType: AssetCategoryId;
   onAssetTypeChange: (nextType: AssetCategoryId) => void;
   spatialUnit: SpatialUnitConfig;
@@ -101,6 +163,7 @@ interface RightInspectorPanelProps {
   analysisResult: AssetAnalysisResult | null;
   analysisError: string | null;
   onAnalyzeModel: () => void;
+  suggestedTab?: InspectorTab | null;
 }
 
 const FACE_ACTIONS: Array<{ label: string; normal: VoxelCoord }> = [
@@ -130,6 +193,49 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   projectName,
+  studioMode,
+  entityType,
+  activeComponentLabel,
+  workspaceMode,
+  onWorkspaceModeChange,
+  components,
+  selectedComponentId,
+  isolatedComponentId,
+  blockMap,
+  poseRotations,
+  anchors,
+  selectedAnchorId,
+  onSelectComponent,
+  onToggleComponentVisible,
+  onSetComponentsVisibility,
+  onRestoreAllVisibility,
+  onToggleComponentLocked,
+  onIsolateComponent,
+  onAddChildComponent,
+  onRenameComponent,
+  onReparentComponent,
+  onReorderComponent,
+  onRemoveComponent,
+  onSelectComponentBlocks,
+  onAssignSelectedToComponent,
+  onInsertStarterBlock,
+  onDuplicateComponentGeometry,
+  onMirrorComponentGeometry,
+  onClearComponentGeometry,
+  onReplaceComponentFromSelection,
+  onUpdateComponentPivot,
+  onUpdateComponentOrientation,
+  onUpdateComponentOffset,
+  onUpdateComponentAxes,
+  onUpdateComponentLimits,
+  onAutoCenterComponentPivot,
+  onSetPoseRotation,
+  onResetJointPose,
+  onResetAllPoses,
+  onSelectAnchor,
+  onAddAnchor,
+  onUpdateAnchor,
+  onDeleteAnchor,
   assetType,
   onAssetTypeChange,
   spatialUnit,
@@ -185,11 +291,24 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   analysisResult,
   analysisError,
   onAnalyzeModel,
+  suggestedTab = null,
 }) => {
   const [activeTab, setActiveTab] = useState<InspectorTab>('selection');
   const [newGroupName, setNewGroupName] = useState('');
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingGroupName, setEditingGroupName] = useState('');
+
+  useEffect(() => {
+    if (studioMode === 'entity') {
+      setActiveTab('entity');
+    }
+  }, [studioMode]);
+
+  useEffect(() => {
+    if (suggestedTab) {
+      setActiveTab(suggestedTab);
+    }
+  }, [suggestedTab]);
 
   const categories = listAssetCategories();
   const activeCategory = getAssetCategory(assetType);
@@ -341,12 +460,13 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
       <div
         role="tablist"
         aria-label="Abas do inspetor"
-        className="grid grid-cols-3 border-b border-[#252b38] bg-[#11141a] shrink-0"
+        className="grid grid-cols-4 border-b border-[#252b38] bg-[#11141a] shrink-0"
       >
         {(
           [
             { id: 'selection', label: 'Seleção' },
-            { id: 'groups', label: `Grupos (${groups.length})` },
+            { id: 'entity', label: studioMode === 'entity' ? 'Partes' : 'Entidade' },
+            { id: 'groups', label: `Grupos` },
             { id: 'asset', label: 'Ativo' },
           ] as const
         ).map((tab) => {
@@ -359,7 +479,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
               aria-selected={isActive}
               data-testid={`inspector-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
-              className={`py-2.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              className={`py-2.5 text-[11px] font-semibold border-b-2 transition-colors whitespace-nowrap ${
                 isActive
                   ? 'border-amber-500 text-amber-300 bg-[#14171f]'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -373,8 +493,63 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
 
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto">
+        {activeTab === 'entity' && (
+          <EntityStudioPanel
+            entityType={entityType}
+            workspaceMode={workspaceMode}
+            onWorkspaceModeChange={onWorkspaceModeChange}
+            components={components}
+            selectedComponentId={selectedComponentId}
+            isolatedComponentId={isolatedComponentId}
+            blockMap={blockMap}
+            selectedBlockIds={selectedIds}
+            poseRotations={poseRotations}
+            anchors={anchors}
+            selectedAnchorId={selectedAnchorId}
+            onSelectComponent={onSelectComponent}
+            onToggleComponentVisible={onToggleComponentVisible}
+            onSetComponentsVisibility={onSetComponentsVisibility}
+            onRestoreAllVisibility={onRestoreAllVisibility}
+            onToggleComponentLocked={onToggleComponentLocked}
+            onIsolateComponent={onIsolateComponent}
+            onAddChildComponent={onAddChildComponent}
+            onRenameComponent={onRenameComponent}
+            onReparentComponent={onReparentComponent}
+            onReorderComponent={onReorderComponent}
+            onRemoveComponent={onRemoveComponent}
+            onSelectComponentBlocks={onSelectComponentBlocks}
+            onAssignSelectedToComponent={onAssignSelectedToComponent}
+            onInsertStarterBlock={onInsertStarterBlock}
+            onDuplicateComponentGeometry={onDuplicateComponentGeometry}
+            onMirrorComponentGeometry={onMirrorComponentGeometry}
+            onClearComponentGeometry={onClearComponentGeometry}
+            onReplaceComponentFromSelection={onReplaceComponentFromSelection}
+            onUpdatePivot={onUpdateComponentPivot}
+            onUpdateOrientation={onUpdateComponentOrientation}
+            onUpdateOffset={onUpdateComponentOffset}
+            onUpdateAxes={onUpdateComponentAxes}
+            onUpdateLimits={onUpdateComponentLimits}
+            onAutoCenterPivot={onAutoCenterComponentPivot}
+            onSetPoseRotation={onSetPoseRotation}
+            onResetJointPose={onResetJointPose}
+            onResetAllPoses={onResetAllPoses}
+            onSelectAnchor={onSelectAnchor}
+            onAddAnchor={onAddAnchor}
+            onUpdateAnchor={onUpdateAnchor}
+            onDeleteAnchor={onDeleteAnchor}
+          />
+        )}
+
         {activeTab === 'selection' && (
           <div className="p-3 flex flex-col gap-3">
+            {activeComponentLabel && (
+              <div className="flex items-center justify-between px-2 py-1 rounded bg-[#181c26] border border-[#262d3d] text-[11px]">
+                <span className="text-slate-400">Parte ativa</span>
+                <span className="text-amber-300 font-semibold truncate max-w-[160px]">
+                  {activeComponentLabel}
+                </span>
+              </div>
+            )}
             {primarySelectedBlock ? (
               <>
                 <div className="flex items-center justify-between">
@@ -1117,7 +1292,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-400">Formato</dt>
-                  <dd className="font-mono-tabular text-slate-300">MFS 1.2.0</dd>
+                  <dd className="font-mono-tabular text-slate-300">MFS 1.3.0</dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-400">Unidade Espacial</dt>

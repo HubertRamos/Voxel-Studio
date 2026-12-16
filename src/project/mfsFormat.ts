@@ -1,16 +1,25 @@
 import type {
+  AnchorKind,
   AssetCategoryId,
   CategorySpecificData,
+  EntityComponent,
+  EntityTemplateId,
+  JointAxesConfig,
+  JointRotationLimits,
   MfsAnchorPoint,
   MfsCollider,
+  MfsEntityData,
   MfsGroup,
+  MfsJoint,
   MfsLayer,
   MfsMaterial,
   MfsMetadata,
   MfsProjectFile,
+  MfsSkeleton,
   MfsTransform,
   SavedProjectRecord,
   SpatialUnitConfig,
+  StudioMode,
   Vector3Tuple,
   VoxelBlock,
 } from '../types/voxel';
@@ -34,9 +43,19 @@ import {
   getAssetCategory,
   resolveCategoryData,
 } from '../assets/registry';
+import {
+  buildSkeletonFromComponents,
+  cloneAnchorPoint,
+  cloneComponent,
+  createDefaultAxes,
+  createDefaultLimits,
+  createEntityComponent,
+  syncGroupsWithComponents,
+} from '../entity/componentSystem';
+import { getEntityTemplate } from '../entity/entityTemplates';
 
 export const MFS_FORMAT_ID = 'MYTHFORGE_MFS' as const;
-export const MFS_FORMAT_VERSION = '1.2.0' as const;
+export const MFS_FORMAT_VERSION = '1.3.0' as const;
 export const DEFAULT_VOXEL_UNIT = 1.0;
 export const DEFAULT_ASSET_TYPE: AssetCategoryId = 'character';
 const LOCAL_STORAGE_KEY = 'mythforge_voxel_studio_projects_v2';
@@ -77,6 +96,34 @@ function parseVector3(raw: unknown, fallback: Vector3Tuple): Vector3Tuple {
   };
 }
 
+function parseAxes(raw: unknown): JointAxesConfig {
+  if (!raw || typeof raw !== 'object') return createDefaultAxes();
+  const r = raw as Record<string, unknown>;
+  return {
+    x: r.x === undefined ? true : Boolean(r.x),
+    y: r.y === undefined ? true : Boolean(r.y),
+    z: r.z === undefined ? true : Boolean(r.z),
+  };
+}
+
+function parseLimits(raw: unknown): JointRotationLimits {
+  const defaults = createDefaultLimits();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const r = raw as Record<string, unknown>;
+  const parseAxis = (val: unknown, fb: { min: number; max: number }) => {
+    if (!val || typeof val !== 'object') return { ...fb };
+    const o = val as Record<string, unknown>;
+    const min = typeof o.min === 'number' && Number.isFinite(o.min) ? Math.max(-180, Math.min(180, o.min)) : fb.min;
+    const max = typeof o.max === 'number' && Number.isFinite(o.max) ? Math.max(-180, Math.min(180, o.max)) : fb.max;
+    return { min: Math.min(min, max), max: Math.max(min, max) };
+  };
+  return {
+    x: parseAxis(r.x, defaults.x),
+    y: parseAxis(r.y, defaults.y),
+    z: parseAxis(r.z, defaults.z),
+  };
+}
+
 export function createDefaultMetadata(
   assetType: AssetCategoryId = DEFAULT_ASSET_TYPE,
   symmetryX = false,
@@ -96,26 +143,95 @@ export function createDefaultMetadata(
     anchors: cat.defaultAnchors.map((a) => ({
       ...a,
       position: cloneVector3(a.position),
+      ...(a.rotation ? { rotation: cloneVector3(a.rotation) } : {}),
       ...(a.direction ? { direction: cloneVector3(a.direction) } : {}),
     })),
     joints: [],
     skeleton: null,
     animations: [],
+    entity: null,
     categoryData: resolveCategoryData(assetType),
     extensions: {},
   };
 }
 
+export interface CreateProjectOptions {
+  projectName?: string;
+  assetType?: AssetCategoryId;
+  studioMode?: StudioMode;
+  entityType?: EntityTemplateId | null;
+}
+
 export function createEmptyProject(
-  projectName = 'Novo Ativo',
-  assetType: AssetCategoryId = DEFAULT_ASSET_TYPE,
+  projectNameOrOptions: string | CreateProjectOptions = 'Novo Ativo',
+  assetTypeArg: AssetCategoryId = DEFAULT_ASSET_TYPE,
 ): MfsProjectFile {
+  const opts: CreateProjectOptions =
+    typeof projectNameOrOptions === 'string'
+      ? { projectName: projectNameOrOptions, assetType: assetTypeArg }
+      : projectNameOrOptions;
+
+  const studioMode: StudioMode =
+    opts.studioMode ?? (opts.entityType ? 'entity' : 'asset');
+  const entityType: EntityTemplateId | null =
+    studioMode === 'entity' ? (opts.entityType ?? 'humanoid') : null;
+
+  const assetType: AssetCategoryId =
+    opts.assetType ?? (studioMode === 'entity' ? 'character' : DEFAULT_ASSET_TYPE);
+  const projectName = (opts.projectName ?? (entityType === 'humanoid' ? 'Novo Humanoide' : 'Novo Ativo')).trim() || 'Novo Ativo';
+
   const now = new Date().toISOString();
+  const baseMeta = createDefaultMetadata(assetType, false);
+
+  if (studioMode === 'entity' && entityType) {
+    const template = getEntityTemplate(entityType);
+    const components = template.createInitialComponents();
+    const groups = syncGroupsWithComponents([], components);
+    const { joints, skeleton } = buildSkeletonFromComponents(components);
+    const anchors = template.createInitialAnchors();
+    const initialVoxels = template.createInitialVoxels
+      ? template.createInitialVoxels(DEFAULT_MATERIAL_ID)
+      : [];
+
+    return {
+      format: MFS_FORMAT_ID,
+      version: MFS_FORMAT_VERSION,
+      projectId: generateProjectId(),
+      projectName,
+      assetType,
+      voxelUnit: DEFAULT_VOXEL_UNIT,
+      spatialUnit: createDefaultSpatialUnit(),
+      createdAt: now,
+      updatedAt: now,
+      transform: createDefaultTransformForCategory(assetType),
+      voxels: initialVoxels,
+      metadata: {
+        ...baseMeta,
+        groups,
+        anchors,
+        joints,
+        skeleton,
+        entity: {
+          studioMode: 'entity',
+          entityType,
+          components,
+          assembled: true,
+        },
+        categoryData: {
+          ...baseMeta.categoryData,
+          rigProfile: entityType === 'humanoid' ? 'biped' : String(baseMeta.categoryData.rigProfile ?? 'biped'),
+          baseHeightVoxels: template.defaultBaseHeightVoxels,
+          prepareJoints: true,
+        },
+      },
+    };
+  }
+
   return {
     format: MFS_FORMAT_ID,
     version: MFS_FORMAT_VERSION,
     projectId: generateProjectId(),
-    projectName: projectName.trim() || 'Novo Ativo',
+    projectName,
     assetType,
     voxelUnit: DEFAULT_VOXEL_UNIT,
     spatialUnit: createDefaultSpatialUnit(),
@@ -123,7 +239,7 @@ export function createEmptyProject(
     updatedAt: now,
     transform: createDefaultTransformForCategory(assetType),
     voxels: [],
-    metadata: createDefaultMetadata(assetType, false),
+    metadata: baseMeta,
   };
 }
 
@@ -142,6 +258,9 @@ export function buildMfsProject(params: {
   materials?: MfsMaterial[];
   colliders?: MfsCollider[];
   anchors?: MfsAnchorPoint[];
+  joints?: MfsJoint[];
+  skeleton?: MfsSkeleton | null;
+  entity?: MfsEntityData | null;
   categoryData?: CategorySpecificData;
   existingMetadata?: Partial<MfsMetadata>;
 }): MfsProjectFile {
@@ -162,6 +281,42 @@ export function buildMfsProject(params: {
         : baseTransform.scale,
   };
 
+  const rawGroups = params.groups
+    ? params.groups.map((g) => ({ ...g }))
+    : Array.isArray(existing?.groups)
+      ? existing.groups.map((g) => ({ ...g }))
+      : [];
+
+  const entityData =
+    params.entity !== undefined ? params.entity : existing?.entity ?? null;
+
+  const components = entityData?.components?.map(cloneComponent) ?? [];
+  const syncedGroups =
+    components.length > 0 ? syncGroupsWithComponents(rawGroups, components) : rawGroups;
+
+  const derivedSkeleton =
+    components.length > 0 ? buildSkeletonFromComponents(components) : null;
+
+  const joints = derivedSkeleton
+    ? derivedSkeleton.joints
+    : Array.isArray(params.joints)
+      ? params.joints
+      : Array.isArray(existing?.joints)
+        ? existing.joints
+        : [];
+
+  const skeleton = derivedSkeleton
+    ? derivedSkeleton.skeleton
+    : params.skeleton !== undefined
+      ? params.skeleton
+      : existing?.skeleton ?? null;
+
+  const anchors = Array.isArray(params.anchors)
+    ? params.anchors.map(cloneAnchorPoint)
+    : Array.isArray(existing?.anchors)
+      ? existing.anchors.map(cloneAnchorPoint)
+      : baseMeta.anchors;
+
   return {
     format: MFS_FORMAT_ID,
     version: MFS_FORMAT_VERSION,
@@ -176,11 +331,7 @@ export function buildMfsProject(params: {
     voxels: serializeBlockMap(params.voxels),
     metadata: {
       ...baseMeta,
-      groups: params.groups
-        ? params.groups.map((g) => ({ ...g }))
-        : Array.isArray(existing?.groups)
-          ? existing.groups
-          : [],
+      groups: syncedGroups,
       layers: params.layers
         ? params.layers.map((l) => ({ ...l }))
         : Array.isArray(existing?.layers) && existing.layers.length > 0
@@ -196,13 +347,17 @@ export function buildMfsProject(params: {
         : Array.isArray(existing?.colliders)
           ? existing.colliders
           : baseMeta.colliders,
-      anchors: Array.isArray(params.anchors)
-        ? params.anchors
-        : Array.isArray(existing?.anchors)
-          ? existing.anchors
-          : baseMeta.anchors,
-      joints: Array.isArray(existing?.joints) ? existing.joints : [],
-      skeleton: existing?.skeleton ?? null,
+      anchors,
+      joints,
+      skeleton,
+      entity: entityData
+        ? {
+            studioMode: entityData.studioMode,
+            entityType: entityData.entityType ?? null,
+            components,
+            assembled: entityData.assembled ?? true,
+          }
+        : null,
       animations: Array.isArray(existing?.animations) ? existing.animations : [],
       categoryData: resolveCategoryData(
         assetType,
@@ -210,7 +365,7 @@ export function buildMfsProject(params: {
       ),
       extensions:
         existing?.extensions && typeof existing.extensions === 'object'
-          ? existing.extensions
+          ? { ...existing.extensions }
           : {},
       symmetryX: params.symmetryX,
     },
@@ -300,7 +455,156 @@ function sanitizeLayers(raw: unknown): MfsLayer[] {
   return out.length > 0 ? out : createDefaultLayers();
 }
 
-export function parseMfsFile(rawText: string): MfsProjectFile {
+const VALID_ANCHOR_KINDS = new Set<AnchorKind>([
+  'grip',
+  'socket',
+  'interaction',
+  'hinge',
+  'mount',
+  'custom',
+]);
+
+function sanitizeAnchors(raw: unknown, fallback: MfsAnchorPoint[]): MfsAnchorPoint[] {
+  if (!Array.isArray(raw)) return fallback;
+  const out: MfsAnchorPoint[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const a = item as Record<string, unknown>;
+    const id =
+      typeof a.id === 'string' && a.id.trim()
+        ? a.id.trim()
+        : `anchor_${out.length + 1}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const kind: AnchorKind =
+      typeof a.kind === 'string' && VALID_ANCHOR_KINDS.has(a.kind as AnchorKind)
+        ? (a.kind as AnchorKind)
+        : 'custom';
+
+    out.push({
+      id,
+      kind,
+      label: typeof a.label === 'string' && a.label.trim() ? a.label.trim() : 'Ponto de Conexão',
+      position: parseVector3(a.position, { x: 0, y: 0, z: 0 }),
+      ...(a.rotation ? { rotation: parseVector3(a.rotation, { x: 0, y: 0, z: 0 }) } : {}),
+      ...(a.direction ? { direction: parseVector3(a.direction, { x: 0, y: 0, z: 1 }) } : {}),
+      parentComponentId:
+        typeof a.parentComponentId === 'string' && a.parentComponentId.trim()
+          ? a.parentComponentId.trim()
+          : null,
+    });
+  }
+  return out;
+}
+
+function sanitizeJoints(raw: unknown): MfsJoint[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MfsJoint[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const j = item as Record<string, unknown>;
+    if (typeof j.id !== 'string' || !j.id.trim()) continue;
+    out.push({
+      id: j.id.trim(),
+      name: typeof j.name === 'string' && j.name.trim() ? j.name.trim() : 'Joint',
+      parentJointId: typeof j.parentJointId === 'string' ? j.parentJointId : null,
+      ...(typeof j.componentId === 'string' ? { componentId: j.componentId } : {}),
+      pivot: parseVector3(j.pivot, { x: 0, y: 0, z: 0 }),
+      ...(j.orientation ? { orientation: parseVector3(j.orientation, { x: 0, y: 0, z: 0 }) } : {}),
+      ...(j.enabledAxes ? { enabledAxes: parseAxes(j.enabledAxes) } : {}),
+      ...(j.rotationLimits ? { rotationLimits: parseLimits(j.rotationLimits) } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeComponents(raw: unknown): EntityComponent[] {
+  if (!Array.isArray(raw)) return [];
+  const out: EntityComponent[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Record<string, unknown>;
+    const id = typeof c.id === 'string' && c.id.trim() ? c.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+
+    const rawGuide =
+      c.guideBounds && typeof c.guideBounds === 'object'
+        ? (c.guideBounds as Record<string, unknown>)
+        : null;
+
+    out.push(
+      createEntityComponent({
+        id,
+        name: typeof c.name === 'string' && c.name.trim() ? c.name.trim() : 'Componente',
+        displayName:
+          typeof c.displayName === 'string' && c.displayName.trim()
+            ? c.displayName.trim()
+            : undefined,
+        parentId: typeof c.parentId === 'string' && c.parentId.trim() ? c.parentId.trim() : null,
+        groupId: typeof c.groupId === 'string' && c.groupId.trim() ? c.groupId.trim() : `grp_${id}`,
+        kind:
+          c.kind === 'joint' || c.kind === 'part' || c.kind === 'group' ? c.kind : 'part',
+        side:
+          c.side === 'center' || c.side === 'left' || c.side === 'right'
+            ? c.side
+            : 'center',
+        mirrorComponentId:
+          typeof c.mirrorComponentId === 'string' && c.mirrorComponentId.trim()
+            ? c.mirrorComponentId.trim()
+            : null,
+        pivot: parseVector3(c.pivot, { x: 0, y: 0, z: 0 }),
+        localOffset: parseVector3(c.localOffset, { x: 0, y: 0, z: 0 }),
+        orientation: parseVector3(c.orientation, { x: 0, y: 0, z: 0 }),
+        localScale: parseVector3(c.localScale, { x: 1, y: 1, z: 1 }),
+        enabledAxes: parseAxes(c.enabledAxes),
+        rotationLimits: parseLimits(c.rotationLimits),
+        guideBounds:
+          rawGuide && rawGuide.min && rawGuide.max
+            ? {
+                min: parseVector3(rawGuide.min, { x: 0, y: 0, z: 0 }),
+                max: parseVector3(rawGuide.max, { x: 1, y: 1, z: 1 }),
+              }
+            : null,
+        visible: c.visible === undefined ? true : Boolean(c.visible),
+        locked: Boolean(c.locked),
+        tags: Array.isArray(c.tags)
+          ? c.tags.filter((t): t is string => typeof t === 'string')
+          : undefined,
+      }),
+    );
+  }
+  return out;
+}
+
+function sanitizeEntityData(raw: unknown): MfsEntityData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const e = raw as Record<string, unknown>;
+  const components = sanitizeComponents(e.components);
+  const studioMode: StudioMode = e.studioMode === 'entity' ? 'entity' : 'asset';
+  if (studioMode === 'asset' && components.length === 0 && !e.entityType) {
+    return null;
+  }
+  return {
+    studioMode,
+    entityType:
+      typeof e.entityType === 'string' && e.entityType.trim()
+        ? (e.entityType.trim() as EntityTemplateId)
+        : null,
+    components,
+    assembled: e.assembled === undefined ? true : Boolean(e.assembled),
+  };
+}
+
+export interface ParseMfsResult {
+  project: MfsProjectFile;
+  migratedFromVersion: string | null;
+}
+
+export function parseMfsFileWithInfo(rawText: string): ParseMfsResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -325,6 +629,10 @@ export function parseMfsFile(rawText: string): MfsProjectFile {
       `Versão do formato .mfs incompatível: "${String(obj.version)}".`,
     );
   }
+
+  const sourceVersion = obj.version;
+  const migratedFromVersion =
+    sourceVersion !== MFS_FORMAT_VERSION ? sourceVersion : null;
 
   if (typeof obj.projectName !== 'string' || obj.projectName.trim().length === 0) {
     throw new Error('O arquivo .mfs não possui um nome de projeto válido.');
@@ -369,8 +677,13 @@ export function parseMfsFile(rawText: string): MfsProjectFile {
 
   const materials = sanitizeMaterials(rawMeta.materials);
   const materialIds = new Set(materials.map((m) => m.id));
-  const groups = sanitizeGroups(rawMeta.groups);
+  const rawGroups = sanitizeGroups(rawMeta.groups);
   const layers = sanitizeLayers(rawMeta.layers);
+  const entityData = sanitizeEntityData(rawMeta.entity);
+  const groups =
+    entityData && entityData.components.length > 0
+      ? syncGroupsWithComponents(rawGroups, entityData.components)
+      : rawGroups;
 
   const validatedBlocks: VoxelBlock[] = [];
   const seenIds = new Set<string>();
@@ -448,6 +761,19 @@ export function parseMfsFile(rawText: string): MfsProjectFile {
   };
 
   const baseMeta = createDefaultMetadata(assetType, false);
+  const joints = sanitizeJoints(rawMeta.joints);
+  const rawSkel =
+    rawMeta.skeleton && typeof rawMeta.skeleton === 'object'
+      ? (rawMeta.skeleton as Record<string, unknown>)
+      : null;
+
+  const skeleton: MfsSkeleton | null = rawSkel
+    ? {
+        rootJointId:
+          typeof rawSkel.rootJointId === 'string' ? rawSkel.rootJointId : null,
+        joints: Array.isArray(rawSkel.joints) ? sanitizeJoints(rawSkel.joints) : joints,
+      }
+    : null;
 
   const metadata: MfsMetadata = {
     targetGame:
@@ -461,17 +787,13 @@ export function parseMfsFile(rawText: string): MfsProjectFile {
     colliders: Array.isArray(rawMeta.colliders)
       ? (rawMeta.colliders as MfsMetadata['colliders'])
       : baseMeta.colliders,
-    anchors: Array.isArray(rawMeta.anchors)
-      ? (rawMeta.anchors as MfsMetadata['anchors'])
-      : baseMeta.anchors,
-    joints: Array.isArray(rawMeta.joints) ? (rawMeta.joints as MfsMetadata['joints']) : [],
-    skeleton:
-      rawMeta.skeleton && typeof rawMeta.skeleton === 'object'
-        ? (rawMeta.skeleton as MfsMetadata['skeleton'])
-        : null,
+    anchors: sanitizeAnchors(rawMeta.anchors, baseMeta.anchors),
+    joints,
+    skeleton,
     animations: Array.isArray(rawMeta.animations)
       ? (rawMeta.animations as MfsMetadata['animations'])
       : [],
+    entity: entityData,
     categoryData: resolveCategoryData(
       assetType,
       rawMeta.categoryData && typeof rawMeta.categoryData === 'object'
@@ -480,38 +802,45 @@ export function parseMfsFile(rawText: string): MfsProjectFile {
     ),
     extensions:
       rawMeta.extensions && typeof rawMeta.extensions === 'object'
-        ? (rawMeta.extensions as Record<string, unknown>)
+        ? { ...(rawMeta.extensions as Record<string, unknown>) }
         : {},
   };
 
   const now = new Date().toISOString();
 
   return {
-    format: MFS_FORMAT_ID,
-    version: MFS_FORMAT_VERSION,
-    projectId:
-      typeof obj.projectId === 'string' && obj.projectId.trim()
-        ? obj.projectId
-        : generateProjectId(),
-    projectName: obj.projectName.trim(),
-    assetType,
-    voxelUnit,
-    spatialUnit,
-    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
-    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
-    transform,
-    voxels: validatedBlocks,
-    metadata,
+    migratedFromVersion,
+    project: {
+      format: MFS_FORMAT_ID,
+      version: MFS_FORMAT_VERSION,
+      projectId:
+        typeof obj.projectId === 'string' && obj.projectId.trim()
+          ? obj.projectId
+          : generateProjectId(),
+      projectName: obj.projectName.trim(),
+      assetType,
+      voxelUnit,
+      spatialUnit,
+      createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
+      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
+      transform,
+      voxels: validatedBlocks,
+      metadata,
+    },
   };
 }
 
-export function sanitizeFilename(projectName: string): string {
+export function parseMfsFile(rawText: string): MfsProjectFile {
+  return parseMfsFileWithInfo(rawText).project;
+}
+
+export function sanitizeFilename(projectName: string, ext = 'mfs'): string {
   const base = projectName
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '_')
     .replace(/^_+|_+$/g, '');
-  return `${base || 'mythforge_modelo'}.mfs`;
+  return `${base || 'mythforge_modelo'}.${ext}`;
 }
 
 export function listSavedProjects(): SavedProjectRecord[] {

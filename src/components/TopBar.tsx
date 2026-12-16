@@ -1,18 +1,24 @@
 import React from 'react';
 import {
+  Accessibility,
   Box,
   CopyPlus,
   Download,
   FilePlus2,
   FolderOpen,
+  GraduationCap,
+  PackageOpen,
   Redo2,
   Save,
   Undo2,
 } from 'lucide-react';
+import type { EntityTemplateId, StudioMode } from '../types/voxel';
 
 interface TopBarProps {
   projectName: string;
   onProjectNameChange: (name: string) => void;
+  studioMode: StudioMode;
+  entityType: EntityTemplateId | null;
   isDirty: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -23,11 +29,16 @@ interface TopBarProps {
   onUndo: () => void;
   onRedo: () => void;
   onExport: () => void;
+  onOpenExportModal: () => void;
+  onOpenLearning: () => void;
+  tutorialActive?: boolean;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   projectName,
   onProjectNameChange,
+  studioMode,
+  entityType,
   isDirty,
   canUndo,
   canRedo,
@@ -38,6 +49,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   onUndo,
   onRedo,
   onExport,
+  onOpenExportModal,
+  onOpenLearning,
+  tutorialActive = false,
 }) => {
   return (
     <header className="h-12 shrink-0 bg-[#14171f] border-b border-[#252b38] px-3 flex items-center justify-between gap-3 select-none">
@@ -67,8 +81,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             onChange={(e) => onProjectNameChange(e.target.value)}
             maxLength={64}
             placeholder="Nome do ativo"
-            className="bg-[#1b202b] border border-[#2a3140] focus:border-amber-500 focus:outline-none rounded px-2.5 py-1 text-xs font-medium text-slate-100 w-44 truncate transition-colors"
+            className="bg-[#1b202b] border border-[#2a3140] focus:border-amber-500 focus:outline-none rounded px-2.5 py-1 text-xs font-medium text-slate-100 w-40 truncate transition-colors"
           />
+          {studioMode === 'entity' && (
+            <span
+              data-testid="badge-entity-studio"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[11px] font-semibold text-sky-300 whitespace-nowrap"
+            >
+              <Accessibility className="w-3 h-3" />
+              <span>Entity{entityType === 'humanoid' ? ' · Humanoide' : ''}</span>
+            </span>
+          )}
           {isDirty && (
             <span
               className="text-xs text-amber-400 whitespace-nowrap"
@@ -87,7 +110,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onNew}
           data-testid="btn-new-project"
           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-slate-200 bg-[#1c212c] hover:bg-[#252b39] border border-[#2b3344] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-500"
-          title="Criar projeto vazio"
+          title="Criar novo projeto (Asset ou Entity Studio)"
         >
           <FilePlus2 className="w-3.5 h-3.5 text-slate-300" />
           <span>Novo</span>
@@ -112,7 +135,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           title="Criar uma cópia deste projeto"
         >
           <CopyPlus className="w-3.5 h-3.5 text-slate-300" />
-          <span className="hidden lg:inline">Duplicar</span>
+          <span className="hidden xl:inline">Duplicar</span>
         </button>
 
         <button
@@ -138,7 +161,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           className="inline-flex items-center gap-1 px-2 py-1.5 rounded text-xs font-medium text-slate-200 bg-[#1c212c] hover:bg-[#252b39] border border-[#2b3344] disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-500"
         >
           <Undo2 className="w-3.5 h-3.5" />
-          <span className="hidden xl:inline">Desfazer</span>
+          <span className="hidden 2xl:inline">Desfazer</span>
         </button>
 
         <button
@@ -151,7 +174,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           className="inline-flex items-center gap-1 px-2 py-1.5 rounded text-xs font-medium text-slate-200 bg-[#1c212c] hover:bg-[#252b39] border border-[#2b3344] disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-500"
         >
           <Redo2 className="w-3.5 h-3.5" />
-          <span className="hidden xl:inline">Refazer</span>
+          <span className="hidden 2xl:inline">Refazer</span>
         </button>
 
         <div className="w-px h-5 bg-[#2a3140] mx-0.5" aria-hidden="true" />
@@ -160,11 +183,40 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onExport}
           data-testid="btn-export-mfs"
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold text-[#11141a] bg-amber-500 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-300"
-          title="Exportar modelo no formato .mfs"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium text-slate-200 bg-[#1c212c] hover:bg-[#252b39] border border-[#2b3344] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-500"
+          title="Exportar projeto editável no formato .mfs"
         >
-          <Download className="w-3.5 h-3.5" />
-          <span>Exportar .mfs</span>
+          <Download className="w-3.5 h-3.5 text-amber-400" />
+          <span>.mfs</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenExportModal}
+          data-testid="btn-open-export"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold text-[#11141a] bg-amber-500 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-300"
+          title="Exportar para Jogos, Web (GLB/GLTF) ou Imagens (PNG/WebP)"
+        >
+          <PackageOpen className="w-3.5 h-3.5" />
+          <span>Exportar 3D / Web</span>
+        </button>
+
+        <div className="w-px h-5 bg-[#2a3140] mx-0.5" aria-hidden="true" />
+
+        <button
+          type="button"
+          onClick={onOpenLearning}
+          data-testid="btn-open-learning"
+          aria-pressed={tutorialActive}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-sky-400 ${
+            tutorialActive
+              ? 'bg-sky-500/20 text-sky-200 border-sky-400/60'
+              : 'text-slate-200 bg-[#1c212c] hover:bg-[#252b39] border-[#2b3344]'
+          }`}
+          title="Abrir Central de Aprendizagem e Tutoriais Interativos"
+        >
+          <GraduationCap className="w-3.5 h-3.5 text-sky-300" />
+          <span>Aprender</span>
         </button>
       </nav>
     </header>

@@ -1,18 +1,23 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
   BlockSize,
   CameraPreset,
   CameraProjectionMode,
+  EntityComponent,
+  MfsAnchorPoint,
   MfsMaterial,
   ToolId,
   Vector3Tuple,
   VoxelBlock,
   VoxelCoord,
+  WorkspaceMode,
 } from '../types/voxel';
 import {
   blocksOverlap,
+  clampInt,
   cloneBlockMap,
   computeFacePlacement,
   findOverlappingBlock,
@@ -34,13 +39,32 @@ import {
   SpatialOccupancyIndex,
 } from '../voxel/voxelMesher';
 import { createDefaultMaterials } from '../materials/materials';
+import {
+  orderComponentsTopologically,
+  partitionBlocksByGroup,
+} from '../entity/componentSystem';
+import {
+  clampJointRotation,
+  computeHierarchyWorldTransforms,
+  transformModelPointWithComponent,
+  type PoseMap,
+} from '../entity/kinematics';
+import {
+  buildEntitySkeletonHierarchy,
+  computeEntitySkeletonBounds,
+  resolveSelectablePartId,
+} from './humanoidSkeletonBuilder';
 
 export interface ViewportHitInfo {
   blockId: string | null;
   hitCell: VoxelCoord;
   faceNormal: VoxelCoord;
   isGround: boolean;
+  isSkeletonSurface?: boolean;
+  skeletonComponentId?: string | null;
 }
+
+export type GizmoMode = 'translate' | 'rotate';
 
 export interface ViewportCallbacks {
   onViewportAction: (
@@ -50,6 +74,17 @@ export interface ViewportCallbacks {
   ) => void;
   onHoverChange: (hit: ViewportHitInfo | null) => void;
   onContextLostChange?: (lost: boolean) => void;
+  onSelectComponent?: (componentId: string | null) => void;
+  onSelectAnchor?: (anchorId: string | null) => void;
+  onUpdateComponentPivot?: (componentId: string, pivot: Vector3Tuple) => void;
+  onUpdateComponentOrientation?: (componentId: string, orientation: Vector3Tuple) => void;
+  onUpdateComponentOffset?: (componentId: string, offset: Vector3Tuple) => void;
+  onUpdateJointPose?: (componentId: string, poseDeg: Vector3Tuple) => void;
+  onUpdateAnchorTransform?: (
+    anchorId: string,
+    position: Vector3Tuple,
+    rotation?: Vector3Tuple,
+  ) => void;
 }
 
 // Pre-allocated scratch helpers (zero GC inside render/raycast loops)
@@ -59,6 +94,11 @@ const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _planeHitPoint = new THREE.Vector3();
 const _rayMouse = new THREE.Vector2();
 const _scratchBoxCenter = new THREE.Vector3();
+const _scratchGizmoEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _scratchQuatA = new THREE.Quaternion();
+const _scratchQuatB = new THREE.Quaternion();
+const _scratchNormal = new THREE.Vector3();
+const _scratchNormalMat = new THREE.Matrix3();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -82,7 +122,6 @@ function createVoxelUnitTextures(maxAnisotropy: number): {
 } {
   const size = 128;
 
-  // World-unit tiled AO/bevel map: white interior so vertex/material colors stay true, subtle 1-unit grid seam
   const colorCanvas = document.createElement('canvas');
   colorCanvas.width = size;
   colorCanvas.height = size;
@@ -178,6 +217,12 @@ export class VoxelViewportEngine {
   private projectionMode: CameraProjectionMode = 'perspective';
   private orthoFrustumHeight = 26;
   private controls: OrbitControls;
+  private transformControls: TransformControls;
+  private gizmoProxy = new THREE.Object3D();
+  private gizmoMode: GizmoMode = 'translate';
+  private gizmoDragStartPivot: Vector3Tuple = { x: 0, y: 0, z: 0 };
+  private gizmoDragStartOffset: Vector3Tuple = { x: 0, y: 0, z: 0 };
+  private gizmoDragStartPos = new THREE.Vector3();
   private pmremEnv: THREE.WebGLRenderTarget;
 
   private unitColorMap: THREE.CanvasTexture;
@@ -186,8 +231,12 @@ export class VoxelViewportEngine {
   private floorTexture: THREE.CanvasTexture;
 
   private modelRoot = new THREE.Group();
+  private articulatedRoot = new THREE.Group();
+  private skeletonRoot = new THREE.Group();
   private chunkGroups = new Map<string, THREE.Group>();
   private raycastTargets: THREE.Mesh[] = [];
+  private articulatedMeshes: THREE.Mesh[] = [];
+  private skeletonPickTargets: THREE.Mesh[] = [];
   private materialCache = new Map<string, THREE.MeshStandardMaterial>();
   private occupancyIndex: SpatialOccupancyIndex | null = null;
 
@@ -200,8 +249,33 @@ export class VoxelViewportEngine {
   private hiddenGroups = new Set<string>();
   private hiddenLayers = new Set<string>();
 
+  // Entity / Articulated state
+  private workspaceMode: WorkspaceMode = 'sculpt';
+  private components: EntityComponent[] = [];
+  private poseRotations: PoseMap = {};
+  private selectedComponentId: string | null = null;
+  private isolatedComponentId: string | null = null;
+  private anchors: MfsAnchorPoint[] = [];
+  private selectedAnchorId: string | null = null;
+  private showSkeletonGuide = true;
+  private showJoints = true;
+  private showGuides = true;
+  private showConnectionPoints = false;
+  private lastEntitySignature = '';
+  private tutorialHighlightId: string | null = null;
+  private tutorialSecondaryIds: string[] = [];
+
+  private componentPivotNodes = new Map<string, THREE.Group>();
+  private jointOverlayGroup = new THREE.Group();
+  private jointPickTargets: THREE.Mesh[] = [];
+  private guideOverlayGroup = new THREE.Group();
+  private guidePickTargets: THREE.Mesh[] = [];
+  private anchorOverlayGroup = new THREE.Group();
+  private anchorPickTargets: THREE.Mesh[] = [];
+
   private symmetryPlaneGroup: THREE.Group;
   private pivotMarkerGroup: THREE.Group;
+  private activePartHighlightGroup = new THREE.Group();
   private selectionGroup = new THREE.Group();
   private selectionUnitGeo: THREE.BoxGeometry;
   private selectionUnitEdgeGeo: THREE.EdgesGeometry;
@@ -219,6 +293,7 @@ export class VoxelViewportEngine {
   private raycaster = new THREE.Raycaster();
   private pointerDownPos = { x: 0, y: 0, button: -1 };
   private lastHoverTime = 0;
+  private suppressNextPointerUp = false;
 
   private activeTool: ToolId = 'build';
   private activeColor = '#f59e0b';
@@ -312,6 +387,31 @@ export class VoxelViewportEngine {
       this.requestRender();
     });
 
+    this.scene.add(this.gizmoProxy);
+    this.transformControls = new TransformControls(
+      this.activeCamera,
+      this.renderer.domElement,
+    );
+    this.transformControls.size = 0.72;
+    this.transformControls.addEventListener('dragging-changed', (event) => {
+      const dragging = Boolean((event as unknown as { value: unknown }).value);
+      this.controls.enabled = !dragging;
+      if (dragging) {
+        this.suppressNextPointerUp = true;
+        this.captureGizmoDragStart();
+      }
+      this.requestRender();
+    });
+    this.transformControls.addEventListener('objectChange', () => {
+      this.handleGizmoObjectChange();
+    });
+    this.transformControls.addEventListener('change', () => {
+      this.requestRender();
+    });
+    const helper = this.transformControls.getHelper();
+    helper.visible = false;
+    this.scene.add(helper);
+
     this.setupLighting();
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
@@ -324,6 +424,13 @@ export class VoxelViewportEngine {
     this.unitRoughMap = roughnessMap;
 
     this.scene.add(this.modelRoot);
+    this.scene.add(this.articulatedRoot);
+    this.articulatedRoot.visible = false;
+    this.scene.add(this.skeletonRoot);
+
+    this.scene.add(this.guideOverlayGroup);
+    this.scene.add(this.jointOverlayGroup);
+    this.scene.add(this.anchorOverlayGroup);
 
     this.symmetryPlaneGroup = this.createSymmetryPlane();
     this.symmetryPlaneGroup.visible = false;
@@ -332,6 +439,8 @@ export class VoxelViewportEngine {
     this.pivotMarkerGroup = this.createPivotMarker();
     this.pivotMarkerGroup.visible = false;
     this.scene.add(this.pivotMarkerGroup);
+
+    this.scene.add(this.activePartHighlightGroup);
 
     this.selectionUnitGeo = new THREE.BoxGeometry(1, 1, 1);
     this.selectionUnitEdgeGeo = new THREE.EdgesGeometry(this.selectionUnitGeo);
@@ -689,6 +798,33 @@ export class VoxelViewportEngine {
     return mat;
   }
 
+  private isArticulatedRenderActive(): boolean {
+    return (
+      this.components.length > 0 &&
+      (this.workspaceMode === 'assembly' || this.workspaceMode === 'rig_test')
+    );
+  }
+
+  private computeEffectiveHiddenGroups(): Set<string> {
+    const next = new Set(this.hiddenGroups);
+    for (const c of this.components) {
+      if (!c.visible) {
+        next.add(c.groupId);
+      }
+    }
+    if (this.isolatedComponentId) {
+      const isolated = this.components.find((c) => c.id === this.isolatedComponentId);
+      if (isolated) {
+        for (const c of this.components) {
+          if (c.id !== isolated.id) {
+            next.add(c.groupId);
+          }
+        }
+      }
+    }
+    return next;
+  }
+
   public syncSceneData(params: {
     blocks: BlockMap;
     materials: MfsMaterial[];
@@ -700,17 +836,18 @@ export class VoxelViewportEngine {
     this.hiddenGroups = params.hiddenGroups;
     this.hiddenLayers = params.hiddenLayers;
 
+    const effectiveHiddenGroups = this.computeEffectiveHiddenGroups();
     const matSig = params.materials
       .map(
         (m) =>
           `${m.id}:${m.roughness}:${m.metalness}:${m.opacity}:${m.emissive}:${m.emissiveIntensity}`,
       )
       .join('|');
-    const hiddenKey = `${Array.from(params.hiddenGroups).sort().join(',')}|${Array.from(
+    const hiddenKey = `${Array.from(effectiveHiddenGroups).sort().join(',')}|${Array.from(
       params.hiddenLayers,
     )
       .sort()
-      .join(',')}`;
+      .join(',')}|${this.isolatedComponentId ?? ''}`;
 
     const materialsChanged = matSig !== this.prevMaterialsSig;
     if (materialsChanged) {
@@ -731,12 +868,12 @@ export class VoxelViewportEngine {
       this.occupancyIndex = new SpatialOccupancyIndex(
         params.blocks,
         params.materials,
-        params.hiddenGroups,
+        effectiveHiddenGroups,
         params.hiddenLayers,
       );
       const chunksMap = groupBlocksByChunk(
         params.blocks,
-        params.hiddenGroups,
+        effectiveHiddenGroups,
         params.hiddenLayers,
       );
 
@@ -789,7 +926,6 @@ export class VoxelViewportEngine {
         this.chunkGroups.set(cKey, group);
       }
 
-      // Rebuild flat raycast target array
       const targets: THREE.Mesh[] = [];
       for (const group of this.chunkGroups.values()) {
         for (const child of group.children) {
@@ -803,9 +939,745 @@ export class VoxelViewportEngine {
     this.prevHiddenKey = hiddenKey;
     this.prevMaterialsSig = matSig;
 
+    this.rebuildArticulatedHierarchy();
+    this.rebuildSkeletonVisuals();
+    this.updateActivePartHighlight();
+    this.updateOverlays();
     this.updateSelectionVisual();
     this.updateHoverVisuals();
     this.requestRender();
+  }
+
+  public syncEntityState(params: {
+    workspaceMode: WorkspaceMode;
+    components: EntityComponent[];
+    poseRotations: PoseMap;
+    selectedComponentId: string | null;
+    isolatedComponentId: string | null;
+    anchors: MfsAnchorPoint[];
+    selectedAnchorId: string | null;
+    showSkeletonGuide?: boolean;
+    showJoints: boolean;
+    showGuides: boolean;
+    showConnectionPoints: boolean;
+    gizmoMode: GizmoMode;
+  }) {
+    const isolationChanged = this.isolatedComponentId !== params.isolatedComponentId;
+    const visibilitySigBefore = this.components
+      .map((c) => `${c.id}:${c.visible ? 1 : 0}`)
+      .join('|');
+    const visibilitySigAfter = params.components
+      .map((c) => `${c.id}:${c.visible ? 1 : 0}`)
+      .join('|');
+    const visibilityChanged = visibilitySigBefore !== visibilitySigAfter;
+    const entitySignature =
+      params.components.length > 0
+        ? `${params.components.length}:${params.components[0].id}`
+        : '';
+    const entityJustActivated =
+      entitySignature !== '' && entitySignature !== this.lastEntitySignature;
+    this.lastEntitySignature = entitySignature;
+
+    const modeChanged = this.workspaceMode !== params.workspaceMode;
+    this.workspaceMode = params.workspaceMode;
+    this.components = params.components;
+    this.poseRotations = params.poseRotations;
+    this.selectedComponentId = params.selectedComponentId;
+    this.isolatedComponentId = params.isolatedComponentId;
+    this.anchors = params.anchors;
+    this.selectedAnchorId = params.selectedAnchorId;
+    this.showSkeletonGuide = params.showSkeletonGuide ?? true;
+    this.showJoints = params.showJoints;
+    this.showGuides = params.showGuides;
+    this.showConnectionPoints = params.showConnectionPoints;
+    this.gizmoMode = params.gizmoMode;
+
+    if (isolationChanged || visibilityChanged) {
+      this.syncSceneData({
+        blocks: this.blockMap,
+        materials: this.materials,
+        hiddenGroups: this.hiddenGroups,
+        hiddenLayers: this.hiddenLayers,
+      });
+      this.syncTransformGizmo();
+      if (entityJustActivated) {
+        this.frameEntityHeroView();
+      }
+      return;
+    }
+
+    if (modeChanged || this.isArticulatedRenderActive()) {
+      this.rebuildArticulatedHierarchy();
+    }
+    this.rebuildSkeletonVisuals();
+    this.updateActivePartHighlight();
+    this.updateOverlays();
+    this.syncTransformGizmo();
+    this.updateHoverVisuals();
+
+    if (entityJustActivated) {
+      this.frameEntityHeroView();
+    } else {
+      this.requestRender();
+    }
+  }
+
+  public setTutorialHighlights(primaryId: string | null, secondaryIds: string[] = []) {
+    const nextSec = secondaryIds ?? [];
+    const samePrimary = this.tutorialHighlightId === primaryId;
+    const sameSec =
+      this.tutorialSecondaryIds.length === nextSec.length &&
+      this.tutorialSecondaryIds.every((id, i) => id === nextSec[i]);
+    if (samePrimary && sameSec) return;
+
+    this.tutorialHighlightId = primaryId;
+    this.tutorialSecondaryIds = [...nextSec];
+    if (this.components.length > 0) {
+      this.rebuildSkeletonVisuals();
+      this.updateActivePartHighlight();
+      this.requestRender();
+    }
+  }
+
+  private clearGroupDisposing(group: THREE.Group) {
+    while (group.children.length > 0) {
+      const child = group.children[0];
+      group.remove(child);
+      child.traverse((obj) => {
+        if (
+          obj instanceof THREE.Mesh ||
+          obj instanceof THREE.Line ||
+          obj instanceof THREE.LineSegments
+        ) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => {
+              if (!this.isCachedMaterial(m)) m.dispose();
+            });
+          } else if (obj.material && !this.isCachedMaterial(obj.material)) {
+            obj.material.dispose();
+          }
+        }
+      });
+    }
+  }
+
+  private isCachedMaterial(mat: THREE.Material): boolean {
+    for (const m of this.materialCache.values()) {
+      if (m === mat) return true;
+    }
+    return false;
+  }
+
+  private rebuildArticulatedHierarchy() {
+    const articulated = this.isArticulatedRenderActive();
+    this.modelRoot.visible = !articulated;
+    this.articulatedRoot.visible = articulated;
+
+    if (!articulated) {
+      this.clearGroupDisposing(this.articulatedRoot);
+      this.componentPivotNodes.clear();
+      this.articulatedMeshes = [];
+      return;
+    }
+
+    this.clearGroupDisposing(this.articulatedRoot);
+    this.componentPivotNodes.clear();
+    this.articulatedMeshes = [];
+
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    const { byGroup, unassigned } = partitionBlocksByGroup(this.blockMap);
+    const ordered = orderComponentsTopologically(this.components);
+    const byId = new Map(this.components.map((c) => [c.id, c]));
+
+    for (const comp of ordered) {
+      const pivotNode = new THREE.Group();
+      pivotNode.name = comp.name;
+      pivotNode.userData.componentId = comp.id;
+
+      const parentComp = comp.parentId ? byId.get(comp.parentId) ?? null : null;
+      const parentPivot = parentComp ? parentComp.pivot : { x: 0, y: 0, z: 0 };
+
+      pivotNode.position.set(
+        comp.pivot.x - parentPivot.x + comp.localOffset.x,
+        comp.pivot.y - parentPivot.y + comp.localOffset.y,
+        comp.pivot.z - parentPivot.z + comp.localOffset.z,
+      );
+
+      const pose = clampJointRotation(comp, this.poseRotations[comp.id] ?? { x: 0, y: 0, z: 0 });
+      pivotNode.rotation.order = 'YXZ';
+      pivotNode.rotation.set(
+        THREE.MathUtils.degToRad(comp.orientation.x + pose.x),
+        THREE.MathUtils.degToRad(comp.orientation.y + pose.y),
+        THREE.MathUtils.degToRad(comp.orientation.z + pose.z),
+      );
+      pivotNode.scale.set(comp.localScale.x, comp.localScale.y, comp.localScale.z);
+
+      const gBlocks = byGroup.get(comp.groupId);
+      if (gBlocks && gBlocks.size > 0 && comp.visible && !effectiveHidden.has(comp.groupId)) {
+        const occ = new SpatialOccupancyIndex(
+          gBlocks,
+          this.materials,
+          undefined,
+          this.hiddenLayers,
+        );
+        const chunks = groupBlocksByChunk(gBlocks, undefined, this.hiddenLayers);
+        for (const [ck, cBlocks] of chunks.entries()) {
+          const built = buildChunkGeometryBuffers(ck, cBlocks, occ, this.materials);
+          for (const batch of built.batches) {
+            // Shift vertices by -comp.pivot so the part mesh rotates cleanly around comp.pivot
+            const shifted = new Float32Array(batch.positions.length);
+            for (let i = 0; i < batch.positions.length; i += 3) {
+              shifted[i] = batch.positions[i] - comp.pivot.x;
+              shifted[i + 1] = batch.positions[i + 1] - comp.pivot.y;
+              shifted[i + 2] = batch.positions[i + 2] - comp.pivot.z;
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(shifted, 3));
+            geo.setAttribute('normal', new THREE.BufferAttribute(batch.normals, 3));
+            geo.setAttribute('uv', new THREE.BufferAttribute(batch.uvs, 2));
+            geo.setAttribute('color', new THREE.BufferAttribute(batch.colors, 3));
+            geo.setIndex(new THREE.BufferAttribute(batch.indices, 1));
+            geo.computeBoundingSphere();
+
+            const matDef =
+              this.materials.find((m) => m.id === batch.materialId) ?? this.materials[0];
+            const threeMat = this.getOrUpdateThreeMaterial(matDef);
+
+            const mesh = new THREE.Mesh(geo, threeMat);
+            mesh.castShadow = !this.isSoftwareGl && matDef.opacity >= 0.999;
+            mesh.receiveShadow = !this.isSoftwareGl;
+            mesh.userData.componentId = comp.id;
+            if (matDef.opacity < 0.999) mesh.renderOrder = 5;
+            pivotNode.add(mesh);
+            this.articulatedMeshes.push(mesh);
+          }
+        }
+      }
+
+      const parentNode =
+        comp.parentId && this.componentPivotNodes.has(comp.parentId)
+          ? this.componentPivotNodes.get(comp.parentId)!
+          : this.articulatedRoot;
+      parentNode.add(pivotNode);
+      this.componentPivotNodes.set(comp.id, pivotNode);
+    }
+
+    if (unassigned.size > 0 && !this.isolatedComponentId) {
+      const occ = new SpatialOccupancyIndex(unassigned, this.materials, undefined, this.hiddenLayers);
+      const chunks = groupBlocksByChunk(unassigned, undefined, this.hiddenLayers);
+      for (const [ck, cBlocks] of chunks.entries()) {
+        const built = buildChunkGeometryBuffers(ck, cBlocks, occ, this.materials);
+        for (const batch of built.batches) {
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.BufferAttribute(batch.positions, 3));
+          geo.setAttribute('normal', new THREE.BufferAttribute(batch.normals, 3));
+          geo.setAttribute('uv', new THREE.BufferAttribute(batch.uvs, 2));
+          geo.setAttribute('color', new THREE.BufferAttribute(batch.colors, 3));
+          geo.setIndex(new THREE.BufferAttribute(batch.indices, 1));
+          geo.computeBoundingSphere();
+          const matDef =
+            this.materials.find((m) => m.id === batch.materialId) ?? this.materials[0];
+          const mesh = new THREE.Mesh(geo, this.getOrUpdateThreeMaterial(matDef));
+          this.articulatedRoot.add(mesh);
+          this.articulatedMeshes.push(mesh);
+        }
+      }
+    }
+  }
+
+  private rebuildSkeletonVisuals() {
+    this.clearGroupDisposing(this.skeletonRoot);
+    this.skeletonPickTargets = [];
+
+    if (this.components.length === 0 || !this.showSkeletonGuide) {
+      this.skeletonRoot.visible = false;
+      return;
+    }
+
+    this.skeletonRoot.visible = true;
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    const built = buildEntitySkeletonHierarchy(this.skeletonRoot, {
+      components: this.components,
+      poseRotations: this.isArticulatedRenderActive() ? this.poseRotations : {},
+      selectedComponentId: this.selectedComponentId,
+      isolatedComponentId: this.isolatedComponentId,
+      hiddenGroups: effectiveHidden,
+      workspaceMode: this.workspaceMode,
+      isSoftwareGl: this.isSoftwareGl,
+      tutorialHighlightId: this.tutorialHighlightId,
+      tutorialSecondaryIds: this.tutorialSecondaryIds,
+    });
+    this.skeletonPickTargets = built.pickTargets;
+    this.skeletonRoot.updateMatrixWorld(true);
+  }
+
+  private updateActivePartHighlight() {
+    this.clearGroupDisposing(this.activePartHighlightGroup);
+    if (!this.selectedComponentId || this.components.length === 0) return;
+
+    const comp = this.components.find((c) => c.id === this.selectedComponentId);
+    if (!comp || !comp.visible) return;
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    if (effectiveHidden.has(comp.groupId)) return;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+
+    for (const blk of this.blockMap.values()) {
+      if (blk.groupId !== comp.groupId) continue;
+      if (blk.layerId && this.hiddenLayers.has(blk.layerId)) continue;
+      minX = Math.min(minX, blk.x);
+      minY = Math.min(minY, blk.y);
+      minZ = Math.min(minZ, blk.z);
+      maxX = Math.max(maxX, blk.x + blk.w);
+      maxY = Math.max(maxY, blk.y + blk.h);
+      maxZ = Math.max(maxZ, blk.z + blk.d);
+    }
+
+    // Only outline actual sculpted blocks so empty limbs keep the ultra-clean thin skeleton look
+    if (Number.isFinite(minX)) {
+      const w = Math.max(0.5, maxX - minX) + 0.08;
+      const h = Math.max(0.5, maxY - minY) + 0.08;
+      const d = Math.max(0.5, maxZ - minZ) + 0.08;
+
+      const boxGeo = new THREE.BoxGeometry(w, h, d);
+      const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+      boxGeo.dispose();
+
+      const edgeMat = new THREE.LineBasicMaterial({
+        color: 0xfbbf24,
+        transparent: true,
+        opacity: 0.88,
+      });
+      const outline = new THREE.LineSegments(edgesGeo, edgeMat);
+      outline.renderOrder = 16;
+      outline.raycast = () => {};
+
+      const centerLocal: Vector3Tuple = {
+        x: (minX + maxX) / 2,
+        y: (minY + maxY) / 2,
+        z: (minZ + maxZ) / 2,
+      };
+
+      if (this.isArticulatedRenderActive()) {
+        const transforms = computeHierarchyWorldTransforms(this.components, this.poseRotations);
+        const wt = transforms.get(comp.id);
+        if (wt) {
+          const wp = transformModelPointWithComponent(centerLocal, comp, wt);
+          outline.position.set(wp.x, wp.y, wp.z);
+          outline.quaternion.set(
+            wt.worldQuaternion[0],
+            wt.worldQuaternion[1],
+            wt.worldQuaternion[2],
+            wt.worldQuaternion[3],
+          );
+          outline.scale.set(comp.localScale.x, comp.localScale.y, comp.localScale.z);
+        } else {
+          outline.position.set(centerLocal.x, centerLocal.y, centerLocal.z);
+        }
+      } else {
+        outline.position.set(centerLocal.x, centerLocal.y, centerLocal.z);
+      }
+
+      this.activePartHighlightGroup.add(outline);
+    }
+  }
+
+  private updateOverlays() {
+    this.clearGroupDisposing(this.jointOverlayGroup);
+    this.clearGroupDisposing(this.guideOverlayGroup);
+    this.clearGroupDisposing(this.anchorOverlayGroup);
+    this.jointPickTargets = [];
+    this.guidePickTargets = [];
+    this.anchorPickTargets = [];
+
+    const poseToUse = this.isArticulatedRenderActive() ? this.poseRotations : {};
+    const transforms = computeHierarchyWorldTransforms(this.components, poseToUse);
+    const byId = new Map(this.components.map((c) => [c.id, c]));
+    const { byGroup } = partitionBlocksByGroup(this.blockMap);
+
+    // 1. Guide bounding volumes (only in pivot/assembly when guide skeleton is shown)
+    if (
+      this.showSkeletonGuide &&
+      this.components.length > 0 &&
+      this.showGuides &&
+      this.workspaceMode !== 'rig_test'
+    ) {
+      for (const comp of this.components) {
+        if (!comp.guideBounds || !comp.visible) continue;
+        if (this.isolatedComponentId && this.isolatedComponentId !== comp.id) continue;
+        const hasSkeletonMesh = this.skeletonPickTargets.some(
+          (m) => m.userData.componentId === comp.id,
+        );
+        const hasBlocks = (byGroup.get(comp.groupId)?.size ?? 0) > 0;
+        const isSelected = comp.id === this.selectedComponentId;
+        if ((hasSkeletonMesh || hasBlocks) && (this.workspaceMode === 'sculpt' || !isSelected)) {
+          continue;
+        }
+
+        const min = comp.guideBounds.min;
+        const max = comp.guideBounds.max;
+        const w = Math.max(0.5, max.x - min.x);
+        const h = Math.max(0.5, max.y - min.y);
+        const d = Math.max(0.5, max.z - min.z);
+        const centerLocal: Vector3Tuple = {
+          x: (min.x + max.x) / 2,
+          y: (min.y + max.y) / 2,
+          z: (min.z + max.z) / 2,
+        };
+
+        const wt = transforms.get(comp.id);
+        const boxGeo = new THREE.BoxGeometry(w, h, d);
+        const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+        const edgeMat = new THREE.LineBasicMaterial({
+          color: isSelected ? 0xf59e0b : comp.side === 'left' ? 0x38bdf8 : comp.side === 'right' ? 0xfb7185 : 0x64748b,
+          transparent: true,
+          opacity: isSelected ? 0.9 : 0.45,
+        });
+        const wire = new THREE.LineSegments(edgesGeo, edgeMat);
+
+        const pickMesh = new THREE.Mesh(
+          boxGeo,
+          new THREE.MeshBasicMaterial({
+            color: isSelected ? 0xf59e0b : 0x38bdf8,
+            transparent: true,
+            opacity: isSelected ? 0.08 : 0.02,
+            depthWrite: false,
+          }),
+        );
+        pickMesh.userData.componentId = comp.id;
+
+        const holder = new THREE.Group();
+        if (wt && this.isArticulatedRenderActive()) {
+          const wp = transformModelPointWithComponent(centerLocal, comp, wt);
+          holder.position.set(wp.x, wp.y, wp.z);
+          holder.quaternion.set(
+            wt.worldQuaternion[0],
+            wt.worldQuaternion[1],
+            wt.worldQuaternion[2],
+            wt.worldQuaternion[3],
+          );
+        } else {
+          holder.position.set(centerLocal.x, centerLocal.y, centerLocal.z);
+        }
+
+        holder.add(wire, pickMesh);
+        this.guideOverlayGroup.add(holder);
+        this.guidePickTargets.push(pickMesh);
+      }
+    }
+
+    // 2. Technical joint axis lines & gizmo spheres (in pivot/assembly/rig_test when guide skeleton is shown)
+    const showTechnicalJointLines =
+      this.showSkeletonGuide &&
+      this.components.length > 0 &&
+      this.showJoints &&
+      this.workspaceMode !== 'sculpt';
+
+    if (showTechnicalJointLines) {
+      const bonePts: number[] = [];
+      for (const comp of this.components) {
+        if (!comp.visible) continue;
+        if (this.isolatedComponentId && this.isolatedComponentId !== comp.id) continue;
+        const wt = transforms.get(comp.id);
+        const worldPos = wt ? wt.worldPosition : comp.pivot;
+
+        if (comp.parentId && !this.isolatedComponentId) {
+          const parentWt = transforms.get(comp.parentId);
+          const parentComp = byId.get(comp.parentId);
+          const pPos = parentWt ? parentWt.worldPosition : parentComp?.pivot;
+          if (pPos) {
+            bonePts.push(pPos.x, pPos.y, pPos.z, worldPos.x, worldPos.y, worldPos.z);
+          }
+        }
+
+        const isSel = comp.id === this.selectedComponentId;
+        const colorHex = isSel
+          ? 0xfbbf24
+          : comp.side === 'left'
+            ? 0x38bdf8
+            : comp.side === 'right'
+              ? 0xf472b6
+              : 0x34d399;
+
+        const marker = new THREE.Mesh(
+          new THREE.SphereGeometry(isSel ? 0.34 : 0.22, 12, 12),
+          new THREE.MeshBasicMaterial({
+            color: colorHex,
+            depthTest: false,
+            transparent: true,
+            opacity: isSel ? 1 : 0.85,
+          }),
+        );
+        marker.position.set(worldPos.x, worldPos.y, worldPos.z);
+        marker.renderOrder = 30;
+        marker.userData.componentId = comp.id;
+        this.jointOverlayGroup.add(marker);
+        this.jointPickTargets.push(marker);
+      }
+
+      if (bonePts.length > 0) {
+        const boneGeo = new THREE.BufferGeometry();
+        boneGeo.setAttribute('position', new THREE.Float32BufferAttribute(bonePts, 3));
+        const boneLines = new THREE.LineSegments(
+          boneGeo,
+          new THREE.LineBasicMaterial({
+            color: 0x94a3b8,
+            transparent: true,
+            opacity: 0.72,
+            depthTest: false,
+          }),
+        );
+        boneLines.renderOrder = 28;
+        boneLines.raycast = () => {};
+        this.jointOverlayGroup.add(boneLines);
+      }
+    }
+
+    // 3. Connection points (anchors / sockets)
+    if (this.anchors.length > 0 && this.showConnectionPoints) {
+      for (const anchor of this.anchors) {
+        let pos = anchor.position;
+        if (anchor.parentComponentId && this.isArticulatedRenderActive()) {
+          const parentComp = byId.get(anchor.parentComponentId);
+          const wt = transforms.get(anchor.parentComponentId);
+          if (parentComp && wt) {
+            pos = transformModelPointWithComponent(anchor.position, parentComp, wt);
+          }
+        }
+
+        const isSel = anchor.id === this.selectedAnchorId;
+        const diamond = new THREE.Mesh(
+          new THREE.OctahedronGeometry(isSel ? 0.36 : 0.25, 0),
+          new THREE.MeshBasicMaterial({
+            color: isSel ? 0xfef08a : 0xa855f7,
+            depthTest: false,
+            transparent: true,
+            opacity: 0.95,
+          }),
+        );
+        diamond.position.set(pos.x, pos.y, pos.z);
+        diamond.renderOrder = 32;
+        diamond.userData.anchorId = anchor.id;
+        this.anchorOverlayGroup.add(diamond);
+        this.anchorPickTargets.push(diamond);
+      }
+    }
+  }
+
+  private syncTransformGizmo() {
+    const helper = this.transformControls.getHelper();
+    const showInMode =
+      this.workspaceMode === 'pivot' ||
+      this.workspaceMode === 'assembly' ||
+      this.workspaceMode === 'rig_test';
+
+    if (!showInMode) {
+      this.transformControls.detach();
+      helper.visible = false;
+      return;
+    }
+
+    const transforms = computeHierarchyWorldTransforms(
+      this.components,
+      this.isArticulatedRenderActive() ? this.poseRotations : {},
+    );
+
+    if (this.workspaceMode === 'pivot' && this.selectedAnchorId) {
+      const anchor = this.anchors.find((a) => a.id === this.selectedAnchorId);
+      if (!anchor) {
+        this.transformControls.detach();
+        helper.visible = false;
+        return;
+      }
+      this.gizmoProxy.position.set(anchor.position.x, anchor.position.y, anchor.position.z);
+      _scratchGizmoEuler.set(
+        THREE.MathUtils.degToRad(anchor.rotation?.x ?? 0),
+        THREE.MathUtils.degToRad(anchor.rotation?.y ?? 0),
+        THREE.MathUtils.degToRad(anchor.rotation?.z ?? 0),
+        'YXZ',
+      );
+      this.gizmoProxy.rotation.copy(_scratchGizmoEuler);
+      this.transformControls.mode = this.gizmoMode;
+      this.transformControls.space = 'world';
+      this.transformControls.translationSnap = this.gizmoMode === 'translate' ? 0.5 : null;
+      this.transformControls.rotationSnap =
+        this.gizmoMode === 'rotate' ? THREE.MathUtils.degToRad(5) : null;
+      this.transformControls.showX = true;
+      this.transformControls.showY = true;
+      this.transformControls.showZ = true;
+      this.transformControls.attach(this.gizmoProxy);
+      helper.visible = true;
+      return;
+    }
+
+    const comp = this.selectedComponentId
+      ? this.components.find((c) => c.id === this.selectedComponentId) ?? null
+      : null;
+
+    if (!comp) {
+      this.transformControls.detach();
+      helper.visible = false;
+      return;
+    }
+
+    if (this.workspaceMode === 'pivot') {
+      this.gizmoProxy.position.set(comp.pivot.x, comp.pivot.y, comp.pivot.z);
+      _scratchGizmoEuler.set(
+        THREE.MathUtils.degToRad(comp.orientation.x),
+        THREE.MathUtils.degToRad(comp.orientation.y),
+        THREE.MathUtils.degToRad(comp.orientation.z),
+        'YXZ',
+      );
+      this.gizmoProxy.rotation.copy(_scratchGizmoEuler);
+      this.transformControls.mode = this.gizmoMode;
+      this.transformControls.space = this.gizmoMode === 'rotate' ? 'local' : 'world';
+      this.transformControls.translationSnap = 0.5;
+      this.transformControls.rotationSnap = THREE.MathUtils.degToRad(5);
+      this.transformControls.showX = true;
+      this.transformControls.showY = true;
+      this.transformControls.showZ = true;
+      this.transformControls.attach(this.gizmoProxy);
+      helper.visible = true;
+      return;
+    }
+
+    if (this.workspaceMode === 'assembly') {
+      const wt = transforms.get(comp.id);
+      const wp = wt ? wt.worldPosition : comp.pivot;
+      this.gizmoProxy.position.set(wp.x, wp.y, wp.z);
+      this.gizmoProxy.rotation.set(0, 0, 0);
+      this.transformControls.mode = 'translate';
+      this.transformControls.space = 'world';
+      this.transformControls.translationSnap = 0.5;
+      this.transformControls.showX = true;
+      this.transformControls.showY = true;
+      this.transformControls.showZ = true;
+      this.transformControls.attach(this.gizmoProxy);
+      helper.visible = true;
+      return;
+    }
+
+    if (this.workspaceMode === 'rig_test') {
+      const wt = transforms.get(comp.id);
+      if (wt) {
+        this.gizmoProxy.position.set(wt.worldPosition.x, wt.worldPosition.y, wt.worldPosition.z);
+        this.gizmoProxy.quaternion.set(
+          wt.worldQuaternion[0],
+          wt.worldQuaternion[1],
+          wt.worldQuaternion[2],
+          wt.worldQuaternion[3],
+        );
+      } else {
+        this.gizmoProxy.position.set(comp.pivot.x, comp.pivot.y, comp.pivot.z);
+        this.gizmoProxy.rotation.set(0, 0, 0);
+      }
+      this.transformControls.mode = 'rotate';
+      this.transformControls.space = 'local';
+      this.transformControls.rotationSnap = THREE.MathUtils.degToRad(2);
+      this.transformControls.showX = comp.enabledAxes.x;
+      this.transformControls.showY = comp.enabledAxes.y;
+      this.transformControls.showZ = comp.enabledAxes.z;
+      this.transformControls.attach(this.gizmoProxy);
+      helper.visible = true;
+    }
+  }
+
+  private captureGizmoDragStart() {
+    this.gizmoDragStartPos.copy(this.gizmoProxy.position);
+    if (this.selectedComponentId) {
+      const comp = this.components.find((c) => c.id === this.selectedComponentId);
+      if (comp) {
+        this.gizmoDragStartPivot = { ...comp.pivot };
+        this.gizmoDragStartOffset = { ...comp.localOffset };
+      }
+    }
+  }
+
+  private handleGizmoObjectChange() {
+    const roundHalf = (n: number) => Math.round(n * 2) / 2;
+
+    if (this.workspaceMode === 'pivot' && this.selectedAnchorId) {
+      const pos: Vector3Tuple = {
+        x: roundHalf(this.gizmoProxy.position.x),
+        y: roundHalf(this.gizmoProxy.position.y),
+        z: roundHalf(this.gizmoProxy.position.z),
+      };
+      _scratchGizmoEuler.setFromQuaternion(this.gizmoProxy.quaternion, 'YXZ');
+      const rot: Vector3Tuple = {
+        x: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.x)),
+        y: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.y)),
+        z: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.z)),
+      };
+      this.callbacks.onUpdateAnchorTransform?.(this.selectedAnchorId, pos, rot);
+      return;
+    }
+
+    if (!this.selectedComponentId) return;
+    const comp = this.components.find((c) => c.id === this.selectedComponentId);
+    if (!comp) return;
+
+    if (this.workspaceMode === 'pivot') {
+      if (this.gizmoMode === 'translate') {
+        const deltaX = roundHalf(this.gizmoProxy.position.x - this.gizmoDragStartPos.x);
+        const deltaY = roundHalf(this.gizmoProxy.position.y - this.gizmoDragStartPos.y);
+        const deltaZ = roundHalf(this.gizmoProxy.position.z - this.gizmoDragStartPos.z);
+        this.callbacks.onUpdateComponentPivot?.(comp.id, {
+          x: this.gizmoDragStartPivot.x + deltaX,
+          y: this.gizmoDragStartPivot.y + deltaY,
+          z: this.gizmoDragStartPivot.z + deltaZ,
+        });
+      } else {
+        _scratchGizmoEuler.setFromQuaternion(this.gizmoProxy.quaternion, 'YXZ');
+        this.callbacks.onUpdateComponentOrientation?.(comp.id, {
+          x: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.x)),
+          y: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.y)),
+          z: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.z)),
+        });
+      }
+      return;
+    }
+
+    if (this.workspaceMode === 'assembly') {
+      const deltaX = roundHalf(this.gizmoProxy.position.x - this.gizmoDragStartPos.x);
+      const deltaY = roundHalf(this.gizmoProxy.position.y - this.gizmoDragStartPos.y);
+      const deltaZ = roundHalf(this.gizmoProxy.position.z - this.gizmoDragStartPos.z);
+      this.callbacks.onUpdateComponentOffset?.(comp.id, {
+        x: this.gizmoDragStartOffset.x + deltaX,
+        y: this.gizmoDragStartOffset.y + deltaY,
+        z: this.gizmoDragStartOffset.z + deltaZ,
+      });
+      return;
+    }
+
+    if (this.workspaceMode === 'rig_test') {
+      const transforms = computeHierarchyWorldTransforms(this.components, this.poseRotations);
+      const parentWt = comp.parentId ? transforms.get(comp.parentId) : null;
+      _scratchQuatA.copy(this.gizmoProxy.quaternion);
+      if (parentWt) {
+        _scratchQuatB.set(
+          parentWt.worldQuaternion[0],
+          parentWt.worldQuaternion[1],
+          parentWt.worldQuaternion[2],
+          parentWt.worldQuaternion[3],
+        );
+        _scratchQuatB.invert();
+        _scratchQuatA.premultiply(_scratchQuatB);
+      }
+      _scratchGizmoEuler.setFromQuaternion(_scratchQuatA, 'YXZ');
+      const rawDeg = {
+        x: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.x) - comp.orientation.x),
+        y: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.y) - comp.orientation.y),
+        z: Math.round(THREE.MathUtils.radToDeg(_scratchGizmoEuler.z) - comp.orientation.z),
+      };
+      const clamped = clampJointRotation(comp, rawDeg);
+      this.callbacks.onUpdateJointPose?.(comp.id, clamped);
+    }
   }
 
   public setTool(tool: ToolId) {
@@ -867,7 +1739,8 @@ export class VoxelViewportEngine {
       this.activeCamera = this.orthographicCamera;
     } else {
       const fovRad = THREE.MathUtils.degToRad(this.perspectiveCamera.fov);
-      const effectiveHeight = this.orthoFrustumHeight / Math.max(0.1, this.orthographicCamera.zoom);
+      const effectiveHeight =
+        this.orthoFrustumHeight / Math.max(0.1, this.orthographicCamera.zoom);
       const desiredDist = effectiveHeight / (2 * Math.tan(fovRad / 2));
       const dir = prevCam.position.clone().sub(target).normalize();
       this.perspectiveCamera.position.copy(target).addScaledVector(dir, desiredDist);
@@ -876,6 +1749,7 @@ export class VoxelViewportEngine {
 
     this.controls.object = this.activeCamera;
     this.controls.update();
+    this.transformControls.camera = this.activeCamera;
     this.requestRender();
   }
 
@@ -899,17 +1773,19 @@ export class VoxelViewportEngine {
   }
 
   private getModelCenterAndSpan(): { center: THREE.Vector3; span: number } {
-    const center = new THREE.Vector3(0, 2, 0);
-    let span = 12;
+    const center = new THREE.Vector3(0, 6, 0);
+    let span = 16;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+
     if (this.blockMap.size > 0) {
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let minY = Infinity;
-      let maxY = -Infinity;
-      let minZ = Infinity;
-      let maxZ = -Infinity;
       for (const b of this.blockMap.values()) {
-        if (b.groupId && this.hiddenGroups.has(b.groupId)) continue;
+        if (b.groupId && effectiveHidden.has(b.groupId)) continue;
         if (b.layerId && this.hiddenLayers.has(b.layerId)) continue;
         minX = Math.min(minX, b.x);
         maxX = Math.max(maxX, b.x + b.w);
@@ -918,28 +1794,68 @@ export class VoxelViewportEngine {
         minZ = Math.min(minZ, b.z);
         maxZ = Math.max(maxZ, b.z + b.d);
       }
-      if (Number.isFinite(minX)) {
-        center.set((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2);
-        span = Math.max(6, maxX - minX, maxY - minY, maxZ - minZ);
+    }
+
+    if (this.components.length > 0) {
+      const skelBounds = computeEntitySkeletonBounds(
+        this.components,
+        effectiveHidden,
+        this.isolatedComponentId,
+      );
+      if (skelBounds) {
+        minX = Math.min(minX, skelBounds.min.x);
+        minY = Math.min(minY, skelBounds.min.y);
+        minZ = Math.min(minZ, skelBounds.min.z);
+        maxX = Math.max(maxX, skelBounds.max.x);
+        maxY = Math.max(maxY, skelBounds.max.y);
+        maxZ = Math.max(maxZ, skelBounds.max.z);
       }
+    }
+
+    if (Number.isFinite(minX)) {
+      center.set((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2);
+      span = Math.max(10, maxX - minX, maxY - minY, maxZ - minZ);
     }
     return { center, span };
   }
 
+  private frameEntityHeroView() {
+    const { center, span } = this.getModelCenterAndSpan();
+    const dist = Math.max(36, span * 1.55);
+    _scratchTargetLook.copy(center);
+    _scratchTargetPos.set(
+      center.x + dist * 0.38,
+      center.y + dist * 0.22,
+      center.z + dist * 0.9,
+    );
+
+    if (this.projectionMode === 'orthographic') {
+      this.orthoFrustumHeight = Math.max(18, span * 1.35);
+      this.orthographicCamera.zoom = 1;
+      this.updateOrthoFrustum();
+    }
+
+    this.activeCamera.position.copy(_scratchTargetPos);
+    this.controls.target.copy(_scratchTargetLook);
+    this.controls.update();
+    this.cameraAnimating = false;
+    this.requestRender();
+  }
+
   public frameModel() {
     const { center, span } = this.getModelCenterAndSpan();
-    const dist = Math.max(10, span * 1.85);
+    const dist = Math.max(10, span * 1.65);
     const dir = this.activeCamera.position
       .clone()
       .sub(this.controls.target)
       .normalize();
-    if (dir.lengthSq() < 0.001) dir.set(0.6, 0.5, 0.7).normalize();
+    if (dir.lengthSq() < 0.001) dir.set(0.38, 0.22, 0.9).normalize();
 
     _scratchTargetLook.copy(center);
     _scratchTargetPos.copy(center).addScaledVector(dir, dist);
 
     if (this.projectionMode === 'orthographic') {
-      this.orthoFrustumHeight = Math.max(8, span * 1.6);
+      this.orthoFrustumHeight = Math.max(8, span * 1.45);
       this.orthographicCamera.zoom = 1;
       this.updateOrthoFrustum();
     }
@@ -1005,11 +1921,13 @@ export class VoxelViewportEngine {
     while (this.selectionGroup.children.length > 0) {
       this.selectionGroup.remove(this.selectionGroup.children[0]);
     }
+    if (this.isArticulatedRenderActive()) return;
 
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
     for (const id of this.selectedIds) {
       const b = this.blockMap.get(id);
       if (!b) continue;
-      if (b.groupId && this.hiddenGroups.has(b.groupId)) continue;
+      if (b.groupId && effectiveHidden.has(b.groupId)) continue;
       if (b.layerId && this.hiddenLayers.has(b.layerId)) continue;
 
       const wrapper = new THREE.Group();
@@ -1044,6 +1962,13 @@ export class VoxelViewportEngine {
   }
 
   private updateHoverVisuals() {
+    if (this.workspaceMode !== 'sculpt') {
+      this.hoverPrimaryGroup.visible = false;
+      this.hoverMirrorGroup.visible = false;
+      this.faceIndicatorMesh.visible = false;
+      return;
+    }
+
     const hit = this.currentHover;
     if (!hit) {
       this.hoverPrimaryGroup.visible = false;
@@ -1060,6 +1985,7 @@ export class VoxelViewportEngine {
         hitCell: hit.hitCell,
         faceNormal: hit.faceNormal,
         anchorBlock,
+        isSkeletonSurface: hit.isSkeletonSurface,
         buildSize: this.buildSize,
         snapMode: this.snapMode,
       });
@@ -1120,7 +2046,7 @@ export class VoxelViewportEngine {
         this.hoverMirrorGroup.visible = false;
       }
 
-      if (!hit.isGround) {
+      if (!hit.isGround && !hit.isSkeletonSurface) {
         this.faceIndicatorMesh.position.set(
           hit.hitCell.x + 0.5 + hit.faceNormal.x * 0.506,
           hit.hitCell.y + 0.5 + hit.faceNormal.y * 0.506,
@@ -1139,6 +2065,7 @@ export class VoxelViewportEngine {
     }
 
     this.faceIndicatorMesh.visible = false;
+
     if (hit.isGround || !anchorBlock) {
       this.hoverPrimaryGroup.visible = false;
       this.hoverMirrorGroup.visible = false;
@@ -1210,34 +2137,79 @@ export class VoxelViewportEngine {
 
     this.raycaster.setFromCamera(_rayMouse, this.activeCamera);
 
-    // 1. Check culled chunk meshes
-    if (this.raycastTargets.length > 0 && this.occupancyIndex) {
-      const intersects = this.raycaster.intersectObjects(this.raycastTargets, false);
-      if (intersects.length > 0) {
-        const hit = intersects[0];
-        if (hit.face) {
-          const nx = Math.round(hit.face.normal.x);
-          const ny = Math.round(hit.face.normal.y);
-          const nz = Math.round(hit.face.normal.z);
+    const voxelHits =
+      this.raycastTargets.length > 0 && this.occupancyIndex
+        ? this.raycaster.intersectObjects(this.raycastTargets, false)
+        : [];
+    const skeletonHits =
+      this.showSkeletonGuide && this.skeletonPickTargets.length > 0
+        ? this.raycaster.intersectObjects(this.skeletonPickTargets, false)
+        : [];
 
-          const cx = Math.floor(hit.point.x - nx * 0.05);
-          const cy = Math.floor(hit.point.y - ny * 0.05);
-          const cz = Math.floor(hit.point.z - nz * 0.05);
+    const firstVoxel = voxelHits[0] ?? null;
+    const firstSkel = skeletonHits[0] ?? null;
+    const isColliderHit = Boolean(firstSkel?.object.userData.isSkeletonCollider);
+    const useVoxel =
+      firstVoxel !== null &&
+      (firstSkel === null || isColliderHit || firstVoxel.distance <= firstSkel.distance + 0.05);
 
-          const occ = this.occupancyIndex.get(cx, cy, cz);
-          if (occ) {
-            return {
-              blockId: occ.blockId,
-              hitCell: { x: cx, y: cy, z: cz },
-              faceNormal: { x: nx, y: ny, z: nz },
-              isGround: false,
-            };
-          }
-        }
+    if (useVoxel && firstVoxel?.face && this.occupancyIndex) {
+      const nx = Math.round(firstVoxel.face.normal.x);
+      const ny = Math.round(firstVoxel.face.normal.y);
+      const nz = Math.round(firstVoxel.face.normal.z);
+
+      const cx = Math.floor(firstVoxel.point.x - nx * 0.05);
+      const cy = Math.floor(firstVoxel.point.y - ny * 0.05);
+      const cz = Math.floor(firstVoxel.point.z - nz * 0.05);
+
+      const occ = this.occupancyIndex.get(cx, cy, cz);
+      if (occ) {
+        return {
+          blockId: occ.blockId,
+          hitCell: { x: cx, y: cy, z: cz },
+          faceNormal: { x: nx, y: ny, z: nz },
+          isGround: false,
+          isSkeletonSurface: false,
+        };
       }
     }
 
-    // 2. Fallback to ground grid plane (y = 0)
+    if (firstSkel && firstSkel.face) {
+      const compId = (firstSkel.object.userData.componentId as string | undefined) ?? null;
+      _scratchNormalMat.getNormalMatrix(firstSkel.object.matrixWorld);
+      _scratchNormal.copy(firstSkel.face.normal).applyMatrix3(_scratchNormalMat).normalize();
+      const ax = Math.abs(_scratchNormal.x);
+      const ay = Math.abs(_scratchNormal.y);
+      const az = Math.abs(_scratchNormal.z);
+      let nx = 0;
+      let ny = 0;
+      let nz = 0;
+      if (ax >= ay && ax >= az) nx = _scratchNormal.x >= 0 ? 1 : -1;
+      else if (ay >= ax && ay >= az) ny = _scratchNormal.y >= 0 ? 1 : -1;
+      else nz = _scratchNormal.z >= 0 ? 1 : -1;
+
+      const cx = clampInt(
+        Math.floor(firstSkel.point.x - nx * 0.1),
+        WORKSPACE_MIN_X,
+        WORKSPACE_MAX_X - 1,
+      );
+      const cy = Math.max(0, Math.floor(firstSkel.point.y - ny * 0.1));
+      const cz = clampInt(
+        Math.floor(firstSkel.point.z - nz * 0.1),
+        WORKSPACE_MIN_Z,
+        WORKSPACE_MAX_Z - 1,
+      );
+
+      return {
+        blockId: null,
+        hitCell: { x: cx, y: cy, z: cz },
+        faceNormal: { x: nx, y: ny, z: nz },
+        isGround: false,
+        isSkeletonSurface: true,
+        skeletonComponentId: compId,
+      };
+    }
+
     if (this.activeTool === 'build') {
       const hitPlane = this.raycaster.ray.intersectPlane(_groundPlane, _planeHitPoint);
       if (hitPlane) {
@@ -1254,6 +2226,7 @@ export class VoxelViewportEngine {
             hitCell: { x: gx, y: 0, z: gz },
             faceNormal: { x: 0, y: 1, z: 0 },
             isGround: true,
+            isSkeletonSurface: false,
           };
         }
       }
@@ -1262,11 +2235,108 @@ export class VoxelViewportEngine {
     return null;
   }
 
+  private pickEntityPartFromBlockId(blockId: string | null): boolean {
+    if (!blockId || this.components.length === 0) return false;
+    const block = this.blockMap.get(blockId);
+    if (!block?.groupId) return false;
+    const comp = this.components.find((c) => c.groupId === block.groupId);
+    if (!comp || !comp.visible) return false;
+    this.callbacks.onSelectComponent?.(comp.id);
+    return true;
+  }
+
+  private pickOverlayTarget(clientX: number, clientY: number): boolean {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return false;
+    _rayMouse.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    _rayMouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(_rayMouse, this.activeCamera);
+
+    // 1. Anchors / connection points (when enabled)
+    if (this.showConnectionPoints && this.anchorPickTargets.length > 0) {
+      const hits = this.raycaster.intersectObjects(this.anchorPickTargets, false);
+      if (hits.length > 0) {
+        const anchorId = hits[0].object.userData.anchorId as string | undefined;
+        if (anchorId) {
+          this.callbacks.onSelectAnchor?.(anchorId);
+          return true;
+        }
+      }
+    }
+
+    // 2. In rig_test / assembly, clicking a visible voxel mesh or skeleton segment selects that component
+    if (this.isArticulatedRenderActive() && this.articulatedMeshes.length > 0) {
+      const hits = this.raycaster.intersectObjects(this.articulatedMeshes, false);
+      if (hits.length > 0) {
+        const componentId = hits[0].object.userData.componentId as string | undefined;
+        if (componentId) {
+          this.callbacks.onSelectComponent?.(componentId);
+          return true;
+        }
+      }
+    }
+
+    if (this.showSkeletonGuide && this.skeletonPickTargets.length > 0) {
+      const hits = this.raycaster.intersectObjects(this.skeletonPickTargets, false);
+      if (hits.length > 0) {
+        const rawId = hits[0].object.userData.componentId as string | undefined;
+        const resolved = resolveSelectablePartId(
+          this.components,
+          rawId ?? null,
+          this.workspaceMode,
+        );
+        if (resolved) {
+          this.callbacks.onSelectComponent?.(resolved);
+          return true;
+        }
+      }
+    }
+
+    // 3. Joint pivot spheres (when enabled)
+    if (this.showSkeletonGuide && this.showJoints && this.jointPickTargets.length > 0) {
+      const hits = this.raycaster.intersectObjects(this.jointPickTargets, false);
+      if (hits.length > 0) {
+        const componentId = hits[0].object.userData.componentId as string | undefined;
+        if (componentId) {
+          this.callbacks.onSelectComponent?.(componentId);
+          return true;
+        }
+      }
+    }
+
+    // 4. Guide bounds fallback
+    if (
+      this.guidePickTargets.length > 0 &&
+      (this.workspaceMode !== 'sculpt' || this.activeTool === 'select')
+    ) {
+      const hits = this.raycaster.intersectObjects(this.guidePickTargets, false);
+      if (hits.length > 0) {
+        const componentId = hits[0].object.userData.componentId as string | undefined;
+        if (componentId) {
+          this.callbacks.onSelectComponent?.(componentId);
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
   private onPointerDown = (e: PointerEvent) => {
     this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
   };
 
   private onPointerMove = (e: PointerEvent) => {
+    if (this.workspaceMode !== 'sculpt' || this.transformControls.dragging) {
+      if (this.currentHover !== null) {
+        this.currentHover = null;
+        this.updateHoverVisuals();
+        this.callbacks.onHoverChange(null);
+        this.requestRender();
+      }
+      return;
+    }
+
     const now = performance.now();
     if (now - this.lastHoverTime < 28) return;
     this.lastHoverTime = now;
@@ -1278,6 +2348,8 @@ export class VoxelViewportEngine {
       (hit !== null &&
         prev !== null &&
         (hit.blockId !== prev.blockId ||
+          hit.skeletonComponentId !== prev.skeletonComponentId ||
+          hit.isSkeletonSurface !== prev.isSkeletonSurface ||
           hit.hitCell.x !== prev.hitCell.x ||
           hit.hitCell.y !== prev.hitCell.y ||
           hit.hitCell.z !== prev.hitCell.z ||
@@ -1295,12 +2367,44 @@ export class VoxelViewportEngine {
   };
 
   private onPointerUp = (e: PointerEvent) => {
+    if (this.suppressNextPointerUp) {
+      this.suppressNextPointerUp = false;
+      return;
+    }
     if (e.button !== 0 || this.pointerDownPos.button !== 0) return;
     const dx = e.clientX - this.pointerDownPos.x;
     const dy = e.clientY - this.pointerDownPos.y;
     if (dx * dx + dy * dy > 25) return;
 
+    if (this.workspaceMode !== 'sculpt') {
+      this.pickOverlayTarget(e.clientX, e.clientY);
+      return;
+    }
+
     const hit = this.computeHit(e.clientX, e.clientY);
+
+    if (this.components.length > 0) {
+      if ((e.altKey || this.activeTool === 'select') && hit && !hit.isGround) {
+        if (hit.blockId) {
+          this.pickEntityPartFromBlockId(hit.blockId);
+          if (e.altKey && this.activeTool !== 'select') return;
+        } else if (hit.skeletonComponentId) {
+          const resolved = resolveSelectablePartId(
+            this.components,
+            hit.skeletonComponentId,
+            this.workspaceMode,
+          );
+          if (resolved) {
+            this.callbacks.onSelectComponent?.(resolved);
+          }
+          if (e.altKey && this.activeTool !== 'select') return;
+        }
+      }
+      if (this.activeTool === 'select' && (!hit || hit.isGround)) {
+        if (this.pickOverlayTarget(e.clientX, e.clientY)) return;
+      }
+    }
+
     if (hit) {
       this.callbacks.onViewportAction(this.activeTool, hit, {
         shiftKey: e.shiftKey,
@@ -1440,12 +2544,20 @@ export class VoxelViewportEngine {
     el.removeEventListener('webglcontextlost', this.onContextLost);
     el.removeEventListener('webglcontextrestored', this.onContextRestored);
 
+    this.transformControls.dispose();
     this.controls.dispose();
     for (const group of this.chunkGroups.values()) {
       group.traverse((child) => {
         if (child instanceof THREE.Mesh) child.geometry.dispose();
       });
     }
+    this.clearGroupDisposing(this.articulatedRoot);
+    this.clearGroupDisposing(this.skeletonRoot);
+    this.clearGroupDisposing(this.activePartHighlightGroup);
+    this.clearGroupDisposing(this.jointOverlayGroup);
+    this.clearGroupDisposing(this.guideOverlayGroup);
+    this.clearGroupDisposing(this.anchorOverlayGroup);
+
     for (const mat of this.materialCache.values()) {
       mat.dispose();
     }

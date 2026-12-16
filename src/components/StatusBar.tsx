@@ -1,5 +1,5 @@
 import React from 'react';
-import type { SpatialUnitConfig, ToolId } from '../types/voxel';
+import type { SpatialUnitConfig, ToolId, WorkspaceMode } from '../types/voxel';
 import type { ViewportHitInfo } from '../viewport/VoxelViewportEngine';
 import { formatCm, type BlockMap } from '../voxel/voxelStore';
 
@@ -9,6 +9,8 @@ interface StatusBarProps {
   spatialUnit: SpatialUnitConfig;
   activeTool: ToolId;
   symmetryX: boolean;
+  activeComponentName?: string | null;
+  workspaceMode?: WorkspaceMode;
   hoverHit: ViewportHitInfo | null;
   blockMap: BlockMap;
   statusMessage: string | null;
@@ -29,12 +31,21 @@ const TOOL_LABELS: Record<ToolId, string> = {
   mirror: 'Espelhar',
 };
 
+const WORKSPACE_LABELS: Record<WorkspaceMode, string> = {
+  sculpt: 'Modelar',
+  pivot: 'Pivôs',
+  assembly: 'Montagem',
+  rig_test: 'Testar Articulações',
+};
+
 export const StatusBar: React.FC<StatusBarProps> = ({
   blockCount,
   totalUnitVolume,
   spatialUnit,
   activeTool,
   symmetryX,
+  activeComponentName,
+  workspaceMode,
   hoverHit,
   blockMap,
   statusMessage,
@@ -65,6 +76,19 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           Ferramenta:{' '}
           <strong className="text-amber-300">{TOOL_LABELS[activeTool]}</strong>
         </span>
+
+        {activeComponentName && (
+          <>
+            <span className="text-slate-600" aria-hidden="true">
+              ·
+            </span>
+            <span className="whitespace-nowrap">
+              Parte:{' '}
+              <strong className="text-sky-300">{activeComponentName}</strong>
+              {workspaceMode ? ` (${WORKSPACE_LABELS[workspaceMode]})` : ''}
+            </span>
+          </>
+        )}
 
         <span className="text-slate-600" aria-hidden="true">
           ·

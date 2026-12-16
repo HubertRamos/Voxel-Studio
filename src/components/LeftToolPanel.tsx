@@ -62,7 +62,7 @@ const TOOLS: Array<{
     id: 'select',
     label: 'Selecionar',
     shortcut: 'S',
-    description: 'Selecionar bloco (Shift+Clique para seleção múltipla)',
+    description: 'Selecionar parte do personagem ou bloco (Shift+Clique para múltiplos)',
     icon: BoxSelect,
   },
   {

@@ -1,5 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Crosshair, Maximize2 } from 'lucide-react';
+import {
+  Anchor,
+  Box,
+  BoxSelect,
+  Camera,
+  ChevronDown,
+  ChevronRight,
+  Crosshair,
+  Eye,
+  EyeOff,
+  GitBranch,
+  Maximize2,
+  Move,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Shapes,
+} from 'lucide-react';
 import type {
   BlockSize,
   CameraPreset,
@@ -7,9 +24,11 @@ import type {
   MfsMaterial,
   ToolId,
   Vector3Tuple,
+  WorkspaceMode,
 } from '../types/voxel';
 import {
   VoxelViewportEngine,
+  type GizmoMode,
   type ViewportHitInfo,
 } from '../viewport/VoxelViewportEngine';
 import type { BlockMap, FaceSnapMode } from '../voxel/voxelStore';
@@ -32,6 +51,23 @@ interface ViewportAreaProps {
   projectionMode: CameraProjectionMode;
   fov: number;
   showPivot: boolean;
+  hasEntityRig: boolean;
+  activeComponentLabel?: string | null;
+  activeTool?: ToolId;
+  onSelectTool?: (tool: ToolId) => void;
+  workspaceMode: WorkspaceMode;
+  gizmoMode: GizmoMode;
+  showSkeletonGuide: boolean;
+  showJoints: boolean;
+  showGuides: boolean;
+  showConnectionPoints: boolean;
+  onWorkspaceModeChange: (mode: WorkspaceMode) => void;
+  onGizmoModeChange: (mode: GizmoMode) => void;
+  onToggleShowSkeletonGuide: () => void;
+  onToggleShowJoints: () => void;
+  onToggleShowGuides: () => void;
+  onToggleShowConnectionPoints: () => void;
+  onResetAllPoses: () => void;
   onToggleProjectionMode: () => void;
   onFovChange: (fov: number) => void;
   onToggleShowPivot: () => void;
@@ -43,6 +79,20 @@ interface ViewportAreaProps {
     modifiers: { shiftKey: boolean; altKey: boolean },
   ) => void;
   onHoverChange: (hit: ViewportHitInfo | null) => void;
+  onSelectComponent: (componentId: string | null) => void;
+  onSelectAnchor: (anchorId: string | null) => void;
+  onUpdateComponentPivot: (componentId: string, pivot: Vector3Tuple) => void;
+  onUpdateComponentOrientation: (componentId: string, orientation: Vector3Tuple) => void;
+  onUpdateComponentOffset: (componentId: string, offset: Vector3Tuple) => void;
+  onUpdateJointPose: (componentId: string, poseDeg: Vector3Tuple) => void;
+  onUpdateAnchorTransform: (
+    anchorId: string,
+    position: Vector3Tuple,
+    rotation?: Vector3Tuple,
+  ) => void;
+  tutorialHighlightId?: string | null;
+  tutorialSecondaryIds?: string[];
+  tutorialOverlay?: React.ReactNode;
 }
 
 export const ViewportArea: React.FC<ViewportAreaProps> = ({
@@ -63,6 +113,23 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   projectionMode,
   fov,
   showPivot,
+  hasEntityRig,
+  activeComponentLabel,
+  activeTool,
+  onSelectTool,
+  workspaceMode,
+  gizmoMode,
+  showSkeletonGuide,
+  showJoints,
+  showGuides,
+  showConnectionPoints,
+  onWorkspaceModeChange,
+  onGizmoModeChange,
+  onToggleShowSkeletonGuide,
+  onToggleShowJoints,
+  onToggleShowGuides,
+  onToggleShowConnectionPoints,
+  onResetAllPoses,
   onToggleProjectionMode,
   onFovChange,
   onToggleShowPivot,
@@ -70,12 +137,43 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   onFrameModel,
   onViewportAction,
   onHoverChange,
+  onSelectComponent,
+  onSelectAnchor,
+  onUpdateComponentPivot,
+  onUpdateComponentOrientation,
+  onUpdateComponentOffset,
+  onUpdateJointPose,
+  onUpdateAnchorTransform,
+  tutorialHighlightId = null,
+  tutorialSecondaryIds,
+  tutorialOverlay,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [showAdvancedToolbar, setShowAdvancedToolbar] = useState(false);
 
-  const callbacksRef = useRef({ onViewportAction, onHoverChange });
-  callbacksRef.current = { onViewportAction, onHoverChange };
+  const callbacksRef = useRef({
+    onViewportAction,
+    onHoverChange,
+    onSelectComponent,
+    onSelectAnchor,
+    onUpdateComponentPivot,
+    onUpdateComponentOrientation,
+    onUpdateComponentOffset,
+    onUpdateJointPose,
+    onUpdateAnchorTransform,
+  });
+  callbacksRef.current = {
+    onViewportAction,
+    onHoverChange,
+    onSelectComponent,
+    onSelectAnchor,
+    onUpdateComponentPivot,
+    onUpdateComponentOrientation,
+    onUpdateComponentOffset,
+    onUpdateJointPose,
+    onUpdateAnchorTransform,
+  };
 
   const initialRef = useRef({
     initialBlocks,
@@ -102,6 +200,18 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
         callbacksRef.current.onViewportAction(tool, hit, modifiers),
       onHoverChange: (hit) => callbacksRef.current.onHoverChange(hit),
       onContextLostChange: (lost) => setContextLost(lost),
+      onSelectComponent: (id) => callbacksRef.current.onSelectComponent(id),
+      onSelectAnchor: (id) => callbacksRef.current.onSelectAnchor(id),
+      onUpdateComponentPivot: (id, p) =>
+        callbacksRef.current.onUpdateComponentPivot(id, p),
+      onUpdateComponentOrientation: (id, o) =>
+        callbacksRef.current.onUpdateComponentOrientation(id, o),
+      onUpdateComponentOffset: (id, off) =>
+        callbacksRef.current.onUpdateComponentOffset(id, off),
+      onUpdateJointPose: (id, pose) =>
+        callbacksRef.current.onUpdateJointPose(id, pose),
+      onUpdateAnchorTransform: (id, pos, rot) =>
+        callbacksRef.current.onUpdateAnchorTransform(id, pos, rot),
     });
 
     engine.syncSceneData({
@@ -129,6 +239,13 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
       engine.dispose();
     };
   }, [engineRef]);
+
+  useEffect(() => {
+    engineRef.current?.setTutorialHighlights(
+      tutorialHighlightId ?? null,
+      tutorialSecondaryIds ?? [],
+    );
+  }, [engineRef, tutorialHighlightId, tutorialSecondaryIds]);
 
   return (
     <main className="flex-1 min-w-0 min-h-0 relative bg-[#11141a] overflow-hidden">
@@ -235,6 +352,247 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
         </button>
       </div>
 
+      {/* Entity Studio / Character Parts Mode Bar (top-left second row when entity active) */}
+      {hasEntityRig && (
+        <div
+          data-testid="entity-workspace-bar"
+          className="absolute top-14 left-3 z-10 flex flex-wrap items-center gap-1.5 bg-[#161a22]/95 border border-[#2a3140] rounded px-2 py-1 select-none"
+        >
+          <div className="flex items-center gap-1">
+            {(
+              [
+                { id: 'sculpt', label: 'Modelar', icon: <Box className="w-3 h-3" /> },
+                { id: 'rig_test', label: 'Testar Articulações', icon: <Play className="w-3 h-3" /> },
+              ] as const
+            ).map((m) => {
+              const active = workspaceMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`workspace-mode-${m.id}`}
+                  onClick={() => onWorkspaceModeChange(m.id)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+                    active
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                      : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+                  }`}
+                >
+                  {m.icon}
+                  <span>{m.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {activeComponentLabel && (
+            <>
+              <div className="w-px h-4 bg-[#2a3140]" aria-hidden="true" />
+              <span
+                data-testid="viewport-active-part"
+                className="text-[11px] text-slate-300 px-1 whitespace-nowrap"
+              >
+                Parte ativa:{' '}
+                <strong className="text-amber-300 font-semibold">
+                  {activeComponentLabel}
+                </strong>
+              </span>
+            </>
+          )}
+
+          {workspaceMode === 'sculpt' && onSelectTool && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="btn-viewport-select-part"
+                onClick={() => onSelectTool('select')}
+                aria-pressed={activeTool === 'select'}
+                title="Clique diretamente em qualquer parte do esqueleto para selecioná-la (S)"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+                  activeTool === 'select'
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                    : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+                }`}
+              >
+                <BoxSelect className="w-3 h-3" />
+                <span>Selecionar Parte (S)</span>
+              </button>
+              <button
+                type="button"
+                data-testid="btn-viewport-build-part"
+                onClick={() => onSelectTool('build')}
+                aria-pressed={activeTool === 'build'}
+                title="Adicionar blocos voxel sobre a parte ativa selecionada (B)"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+                  activeTool === 'build'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                    : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+                }`}
+              >
+                <Box className="w-3 h-3" />
+                <span>Construir (B)</span>
+              </button>
+            </div>
+          )}
+
+          {(workspaceMode === 'assembly' || workspaceMode === 'rig_test') && (
+            <button
+              type="button"
+              data-testid="btn-reset-pose"
+              onClick={onResetAllPoses}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-[#1e2430] hover:bg-[#2a3142] text-amber-300 border border-[#3a4256]"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Restaurar Pose</span>
+            </button>
+          )}
+
+          <div className="w-px h-4 bg-[#2a3140]" aria-hidden="true" />
+
+          <button
+            type="button"
+            data-testid="btn-toggle-skeleton-guide"
+            onClick={onToggleShowSkeletonGuide}
+            aria-pressed={showSkeletonGuide}
+            title="Exibir ou ocultar o esqueleto-guia mantendo os voxels do personagem visíveis"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+              showSkeletonGuide
+                ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                : 'bg-[#1e2430] text-slate-400 hover:text-slate-200 border-[#2e3647]'
+            }`}
+          >
+            {showSkeletonGuide ? (
+              <Eye className="w-3 h-3" />
+            ) : (
+              <EyeOff className="w-3 h-3" />
+            )}
+            <span>{showSkeletonGuide ? 'Esqueleto-Guia' : 'Guia Oculto'}</span>
+          </button>
+
+          <div className="w-px h-4 bg-[#2a3140]" aria-hidden="true" />
+
+          <button
+            type="button"
+            data-testid="btn-viewport-advanced"
+            aria-expanded={showAdvancedToolbar}
+            onClick={() => setShowAdvancedToolbar((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition-colors ${
+              showAdvancedToolbar || workspaceMode === 'pivot' || workspaceMode === 'assembly'
+                ? 'bg-[#232a38] text-slate-100 border-[#384257]'
+                : 'bg-[#1e2430] text-slate-400 hover:text-slate-200 border-[#2e3647]'
+            }`}
+          >
+            <span>Avançado</span>
+            {showAdvancedToolbar ? (
+              <ChevronDown className="w-3 h-3" />
+            ) : (
+              <ChevronRight className="w-3 h-3" />
+            )}
+          </button>
+
+          {showAdvancedToolbar && (
+            <>
+              <button
+                type="button"
+                data-testid="workspace-mode-pivot"
+                onClick={() => onWorkspaceModeChange('pivot')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+                  workspaceMode === 'pivot'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                    : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+                }`}
+              >
+                <Crosshair className="w-3 h-3" />
+                <span>Pivôs</span>
+              </button>
+              <button
+                type="button"
+                data-testid="workspace-mode-assembly"
+                onClick={() => onWorkspaceModeChange('assembly')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+                  workspaceMode === 'assembly'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                    : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+                }`}
+              >
+                <Shapes className="w-3 h-3" />
+                <span>Montagem</span>
+              </button>
+
+              {workspaceMode === 'pivot' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onGizmoModeChange('translate')}
+                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded text-[11px] border ${
+                      gizmoMode === 'translate'
+                        ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                        : 'bg-[#1e2430] text-slate-300 border-[#2e3647]'
+                    }`}
+                  >
+                    <Move className="w-3 h-3" />
+                    <span>Posição</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onGizmoModeChange('rotate')}
+                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded text-[11px] border ${
+                      gizmoMode === 'rotate'
+                        ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                        : 'bg-[#1e2430] text-slate-300 border-[#2e3647]'
+                    }`}
+                  >
+                    <RotateCw className="w-3 h-3" />
+                    <span>Orientação</span>
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={onToggleShowJoints}
+                aria-pressed={showJoints}
+                className={`inline-flex items-center gap-1 px-1.5 py-1 rounded text-[11px] border ${
+                  showJoints
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                    : 'bg-[#1e2430] text-slate-400 border-[#2e3647]'
+                }`}
+              >
+                <GitBranch className="w-3 h-3" />
+                <span>Juntas</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleShowGuides}
+                aria-pressed={showGuides}
+                className={`inline-flex items-center gap-1 px-1.5 py-1 rounded text-[11px] border ${
+                  showGuides
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    : 'bg-[#1e2430] text-slate-400 border-[#2e3647]'
+                }`}
+              >
+                <span>Guias</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleShowConnectionPoints}
+                aria-pressed={showConnectionPoints}
+                className={`inline-flex items-center gap-1 px-1.5 py-1 rounded text-[11px] border ${
+                  showConnectionPoints
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                    : 'bg-[#1e2430] text-slate-400 border-[#2e3647]'
+                }`}
+              >
+                <Anchor className="w-3 h-3" />
+                <span>Conexões</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Axes & Navigation Legend (bottom-left) */}
       <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex items-center gap-3 bg-[#161a22]/90 border border-[#252c3a] rounded px-2.5 py-1 text-xs text-slate-400 select-none">
         <span className="font-mono-tabular flex items-center gap-2">
@@ -248,6 +606,8 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
           Multi/Inverso
         </span>
       </div>
+
+      {tutorialOverlay}
 
       {contextLost && (
         <div

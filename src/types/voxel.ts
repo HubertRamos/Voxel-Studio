@@ -14,6 +14,20 @@ export type ToolId =
 export type CameraPreset = 'iso' | 'front' | 'right' | 'top';
 export type CameraProjectionMode = 'perspective' | 'orthographic';
 
+export type StudioMode = 'asset' | 'entity';
+export type WorkspaceMode = 'sculpt' | 'pivot' | 'assembly' | 'rig_test';
+
+export type EntityTemplateId =
+  | 'humanoid'
+  | 'quadruped'
+  | 'creature'
+  | 'insect'
+  | 'bird'
+  | 'serpentine'
+  | 'mechanical'
+  | 'custom'
+  | (string & {});
+
 export type BuiltinAssetCategoryId =
   | 'character'
   | 'creature'
@@ -121,19 +135,80 @@ export interface MfsCollider {
   isTrigger?: boolean;
 }
 
+export type AnchorKind = 'grip' | 'socket' | 'interaction' | 'hinge' | 'mount' | 'custom';
+
 export interface MfsAnchorPoint {
   id: string;
-  kind: 'grip' | 'socket' | 'interaction' | 'hinge' | 'mount' | 'custom';
+  kind: AnchorKind;
   label: string;
   position: Vector3Tuple;
+  rotation?: Vector3Tuple;
   direction?: Vector3Tuple;
+  parentComponentId?: string | null;
+}
+
+export interface AxisRotationLimit {
+  min: number;
+  max: number;
+}
+
+export interface JointRotationLimits {
+  x: AxisRotationLimit;
+  y: AxisRotationLimit;
+  z: AxisRotationLimit;
+}
+
+export interface JointAxesConfig {
+  x: boolean;
+  y: boolean;
+  z: boolean;
+}
+
+export interface ComponentGuideBounds {
+  min: Vector3Tuple;
+  max: Vector3Tuple;
+}
+
+export type ComponentKind = 'joint' | 'part' | 'group';
+export type ComponentSide = 'center' | 'left' | 'right';
+
+export interface EntityComponent {
+  id: string;
+  name: string;
+  displayName?: string;
+  parentId: string | null;
+  groupId: string;
+  kind: ComponentKind;
+  side?: ComponentSide;
+  mirrorComponentId?: string | null;
+  pivot: Vector3Tuple;
+  localOffset: Vector3Tuple;
+  orientation: Vector3Tuple;
+  localScale: Vector3Tuple;
+  enabledAxes: JointAxesConfig;
+  rotationLimits: JointRotationLimits;
+  guideBounds?: ComponentGuideBounds | null;
+  visible: boolean;
+  locked: boolean;
+  tags?: string[];
+}
+
+export interface MfsEntityData {
+  studioMode: StudioMode;
+  entityType: EntityTemplateId | null;
+  components: EntityComponent[];
+  assembled?: boolean;
 }
 
 export interface MfsJoint {
   id: string;
   name: string;
   parentJointId?: string | null;
-  pivot: VoxelCoord;
+  componentId?: string;
+  pivot: Vector3Tuple;
+  orientation?: Vector3Tuple;
+  enabledAxes?: JointAxesConfig;
+  rotationLimits?: JointRotationLimits;
 }
 
 export interface MfsSkeleton {
@@ -161,13 +236,14 @@ export interface MfsMetadata {
   joints: MfsJoint[];
   skeleton: MfsSkeleton | null;
   animations: MfsAnimation[];
+  entity?: MfsEntityData | null;
   categoryData: CategorySpecificData;
   extensions: Record<string, unknown>;
 }
 
 export interface MfsProjectFile {
   format: 'MYTHFORGE_MFS';
-  version: '1.2.0' | '1.1.0' | '1.0.0';
+  version: '1.3.0' | '1.2.0' | '1.1.0' | '1.0.0';
   projectId: string;
   projectName: string;
   assetType: AssetCategoryId;
@@ -218,4 +294,33 @@ export interface AssetAnalysisResult {
     legend: Record<string, string>;
     confidence: number;
   } | null;
+}
+
+export type ExportProfileId = 'game' | 'web' | 'visual';
+export type GltfExportFormat = 'glb' | 'gltf';
+export type ImageExportFormat = 'png' | 'webp';
+export type ImageExportMode = 'single' | 'spritesheet';
+
+export interface GltfExportOptions {
+  profile: 'game' | 'web';
+  format: GltfExportFormat;
+  includeJoints: boolean;
+  includeConnectionPoints: boolean;
+  includePose: boolean;
+  scale: number;
+  optimizeGeometry: boolean;
+  embedExtensions: boolean;
+}
+
+export interface ImageExportOptions {
+  format: ImageExportFormat;
+  mode: ImageExportMode;
+  width: number;
+  height: number;
+  transparentBackground: boolean;
+  backgroundColor: string;
+  cameraAngle: CameraPreset | 'current';
+  spritesheetFrames: number;
+  quality: number;
+  includeHelpers: boolean;
 }

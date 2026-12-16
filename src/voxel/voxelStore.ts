@@ -181,6 +181,7 @@ export interface FacePlacementInput {
   hitCell: VoxelCoord;
   faceNormal: VoxelCoord;
   anchorBlock?: VoxelBlock | null;
+  isSkeletonSurface?: boolean;
   buildSize: BlockSize;
   snapMode?: FaceSnapMode;
 }
@@ -188,6 +189,14 @@ export interface FacePlacementInput {
 export function computeFacePlacement(input: FacePlacementInput): VoxelCoord {
   const size = normalizeBlockSize(input.buildSize);
   const snapMode = input.snapMode ?? 'cursor';
+
+  if (input.isSkeletonSurface && !input.anchorBlock) {
+    return {
+      x: input.hitCell.x - Math.floor((size.w - 1) / 2),
+      y: Math.max(0, input.hitCell.y - Math.floor((size.h - 1) / 2)),
+      z: input.hitCell.z - Math.floor((size.d - 1) / 2),
+    };
+  }
 
   if (input.isGround || !input.anchorBlock) {
     return {

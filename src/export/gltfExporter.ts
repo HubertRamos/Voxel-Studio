@@ -1,0 +1,524 @@
+import * as THREE from 'three';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import type {
+  EntityComponent,
+  GltfExportOptions,
+  MfsAnchorPoint,
+  MfsGroup,
+  MfsMaterial,
+  MfsTransform,
+  Vector3Tuple,
+  VoxelBlock,
+} from '../types/voxel';
+import {
+  cloneBlockMap,
+  mergeBlocks,
+  type BlockMap,
+} from '../voxel/voxelStore';
+import {
+  buildChunkGeometryBuffers,
+  groupBlocksByChunk,
+  SpatialOccupancyIndex,
+} from '../voxel/voxelMesher';
+import {
+  orderComponentsTopologically,
+  partitionBlocksByGroup,
+} from '../entity/componentSystem';
+import {
+  computeHierarchyWorldTransforms,
+  type PoseMap,
+} from '../entity/kinematics';
+
+export interface ExportSceneInput {
+  projectName: string;
+  blocks: BlockMap;
+  materials: MfsMaterial[];
+  groups: MfsGroup[];
+  components: EntityComponent[];
+  anchors: MfsAnchorPoint[];
+  transform: MfsTransform;
+  hiddenLayers?: Set<string>;
+  poseRotations?: PoseMap;
+}
+
+export interface BuiltExportStats {
+  nodeCount: number;
+  meshCount: number;
+  jointCount: number;
+  triangleCount: number;
+  anchorCount: number;
+  optimizedBlocksBefore: number;
+  optimizedBlocksAfter: number;
+}
+
+export interface BuiltExportScene {
+  root: THREE.Group;
+  stats: BuiltExportStats;
+  dispose: () => void;
+}
+
+/**
+ * Losslessly merges compatible adjacent blocks on a TEMPORARY copy of the BlockMap.
+ * Never mutates the original editor blocks.
+ */
+export function optimizeBlockMapLossless(source: BlockMap): BlockMap {
+  if (source.size < 2) return cloneBlockMap(source);
+  const working = cloneBlockMap(source);
+  const buckets = new Map<string, string[]>();
+
+  for (const blk of working.values()) {
+    const key = `${blk.color}|${blk.materialId}|${blk.groupId ?? ''}|${blk.layerId ?? ''}`;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(blk.id);
+  }
+
+  let current = working;
+  for (const ids of buckets.values()) {
+    if (ids.length < 2) continue;
+    const merged = mergeBlocks(current, ids);
+    if (merged.changed) {
+      current = merged.nextMap;
+    }
+  }
+  return current;
+}
+
+function createExportThreeMaterials(
+  materials: MfsMaterial[],
+): { map: Map<string, THREE.MeshStandardMaterial>; list: THREE.MeshStandardMaterial[] } {
+  const map = new Map<string, THREE.MeshStandardMaterial>();
+  const list: THREE.MeshStandardMaterial[] = [];
+
+  for (const m of materials) {
+    const isTransparent = m.opacity < 0.999;
+    const mat = new THREE.MeshStandardMaterial({
+      name: m.name,
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: m.roughness,
+      metalness: m.metalness,
+      opacity: m.opacity,
+      transparent: isTransparent,
+      depthWrite: !isTransparent,
+      emissive: new THREE.Color(m.emissive || '#000000'),
+      emissiveIntensity: m.emissiveIntensity ?? 0,
+    });
+    map.set(m.id, mat);
+    list.push(mat);
+  }
+
+  return { map, list };
+}
+
+function buildMeshesForBlockSet(
+  blocks: BlockMap,
+  materials: MfsMaterial[],
+  threeMatMap: Map<string, THREE.MeshStandardMaterial>,
+  pivotOffset: Vector3Tuple,
+  hiddenLayers?: Set<string>,
+  meshNamePrefix = 'VoxelMesh',
+): { meshes: THREE.Mesh[]; triangles: number; geometries: THREE.BufferGeometry[] } {
+  const meshes: THREE.Mesh[] = [];
+  const geometries: THREE.BufferGeometry[] = [];
+  let triangles = 0;
+
+  if (blocks.size === 0) {
+    return { meshes, triangles, geometries };
+  }
+
+  const occupancy = new SpatialOccupancyIndex(blocks, materials, undefined, hiddenLayers);
+  const chunks = groupBlocksByChunk(blocks, undefined, hiddenLayers);
+
+  // Merge batches across chunks by materialId for clean low-draw-call output
+  const mergedByMat = new Map<
+    string,
+    { pos: number[]; norm: number[]; uv: number[]; col: number[]; idx: number[]; vOffset: number }
+  >();
+
+  for (const [ck, chunkBlocks] of chunks.entries()) {
+    const built = buildChunkGeometryBuffers(ck, chunkBlocks, occupancy, materials);
+    for (const batch of built.batches) {
+      let acc = mergedByMat.get(batch.materialId);
+      if (!acc) {
+        acc = { pos: [], norm: [], uv: [], col: [], idx: [], vOffset: 0 };
+        mergedByMat.set(batch.materialId, acc);
+      }
+
+      const vCount = batch.positions.length / 3;
+      for (let i = 0; i < batch.positions.length; i += 3) {
+        acc.pos.push(
+          batch.positions[i] - pivotOffset.x,
+          batch.positions[i + 1] - pivotOffset.y,
+          batch.positions[i + 2] - pivotOffset.z,
+        );
+        acc.norm.push(batch.normals[i], batch.normals[i + 1], batch.normals[i + 2]);
+        acc.col.push(batch.colors[i], batch.colors[i + 1], batch.colors[i + 2]);
+      }
+      for (let i = 0; i < batch.uvs.length; i++) {
+        acc.uv.push(batch.uvs[i]);
+      }
+      for (let i = 0; i < batch.indices.length; i++) {
+        acc.idx.push(batch.indices[i] + acc.vOffset);
+      }
+      acc.vOffset += vCount;
+    }
+  }
+
+  for (const [matId, acc] of mergedByMat.entries()) {
+    if (acc.idx.length === 0) continue;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(acc.pos, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(acc.norm, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(acc.uv, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(acc.col, 3));
+    geo.setIndex(acc.idx);
+    geo.computeBoundingSphere();
+
+    const mat = threeMatMap.get(matId) ?? Array.from(threeMatMap.values())[0];
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = `${meshNamePrefix}_${matId}`;
+    meshes.push(mesh);
+    geometries.push(geo);
+    triangles += acc.idx.length / 3;
+  }
+
+  return { meshes, triangles, geometries };
+}
+
+function sanitizeNodeName(name: string): string {
+  return name.trim().replace(/\s+/g, '_') || 'Node';
+}
+
+export function buildExportSceneGraph(
+  input: ExportSceneInput,
+  options: GltfExportOptions,
+): BuiltExportScene {
+  const optimizedBlocksBefore = input.blocks.size;
+  const workingBlocks = options.optimizeGeometry
+    ? optimizeBlockMapLossless(input.blocks)
+    : cloneBlockMap(input.blocks);
+  const optimizedBlocksAfter = workingBlocks.size;
+
+  const { map: threeMatMap, list: createdMats } = createExportThreeMaterials(input.materials);
+  const createdGeometries: THREE.BufferGeometry[] = [];
+
+  const root = new THREE.Group();
+  root.name = sanitizeNodeName(input.projectName || 'MythforgeAsset');
+  const exportScale = Number.isFinite(options.scale) && options.scale > 0 ? options.scale : 1;
+  root.scale.set(exportScale, exportScale, exportScale);
+
+  let meshCount = 0;
+  let jointCount = 0;
+  let triangleCount = 0;
+  let anchorCount = 0;
+
+  if (options.embedExtensions) {
+    root.userData.mythforge = {
+      exporter: 'MYTHFORGE VOXEL STUDIO',
+      profile: options.profile,
+      projectName: input.projectName,
+      pivot: input.transform.pivot,
+    };
+  }
+
+  const componentNodeMap = new Map<string, THREE.Group>();
+  const componentById = new Map(input.components.map((c) => [c.id, c]));
+
+  if (input.components.length > 0 && options.includeJoints) {
+    const { byGroup, unassigned } = partitionBlocksByGroup(workingBlocks);
+    const ordered = orderComponentsTopologically(input.components);
+    const transforms = computeHierarchyWorldTransforms(
+      ordered,
+      options.includePose ? input.poseRotations : {},
+    );
+
+    for (const comp of ordered) {
+      const node = new THREE.Group();
+      node.name = comp.name;
+      jointCount++;
+
+      const parentComp = comp.parentId ? componentById.get(comp.parentId) ?? null : null;
+      const t = transforms.get(comp.id);
+      if (t) {
+        node.position.set(t.localPosition.x, t.localPosition.y, t.localPosition.z);
+        node.rotation.order = 'YXZ';
+        node.rotation.set(
+          THREE.MathUtils.degToRad(t.localRotationDeg.x),
+          THREE.MathUtils.degToRad(t.localRotationDeg.y),
+          THREE.MathUtils.degToRad(t.localRotationDeg.z),
+        );
+      } else {
+        const parentPivot = parentComp ? parentComp.pivot : { x: 0, y: 0, z: 0 };
+        node.position.set(
+          comp.pivot.x - parentPivot.x + comp.localOffset.x,
+          comp.pivot.y - parentPivot.y + comp.localOffset.y,
+          comp.pivot.z - parentPivot.z + comp.localOffset.z,
+        );
+      }
+      node.scale.set(comp.localScale.x, comp.localScale.y, comp.localScale.z);
+
+      if (options.embedExtensions) {
+        node.userData.mythforgeJoint = {
+          componentId: comp.id,
+          groupId: comp.groupId,
+          kind: comp.kind,
+          side: comp.side ?? 'center',
+          pivot: comp.pivot,
+          enabledAxes: comp.enabledAxes,
+          rotationLimits: comp.rotationLimits,
+        };
+      }
+
+      const compBlocks = byGroup.get(comp.groupId);
+      if (compBlocks && compBlocks.size > 0 && comp.visible) {
+        const built = buildMeshesForBlockSet(
+          compBlocks,
+          input.materials,
+          threeMatMap,
+          comp.pivot,
+          input.hiddenLayers,
+          `${sanitizeNodeName(comp.name)}_Mesh`,
+        );
+        for (const m of built.meshes) {
+          node.add(m);
+          meshCount++;
+        }
+        triangleCount += built.triangles;
+        createdGeometries.push(...built.geometries);
+      }
+
+      const parentNode =
+        comp.parentId && componentNodeMap.has(comp.parentId)
+          ? componentNodeMap.get(comp.parentId)!
+          : root;
+      parentNode.add(node);
+      componentNodeMap.set(comp.id, node);
+    }
+
+    if (unassigned.size > 0) {
+      const built = buildMeshesForBlockSet(
+        unassigned,
+        input.materials,
+        threeMatMap,
+        input.transform.pivot,
+        input.hiddenLayers,
+        'Unassigned_Mesh',
+      );
+      for (const m of built.meshes) {
+        root.add(m);
+        meshCount++;
+      }
+      triangleCount += built.triangles;
+      createdGeometries.push(...built.geometries);
+    }
+  } else {
+    // Standard Asset Studio export (respecting groups if present or merged)
+    const { byGroup, unassigned } = partitionBlocksByGroup(workingBlocks);
+    if (input.groups.length > 0 && options.includeJoints) {
+      for (const grp of input.groups) {
+        if (!grp.visible) continue;
+        const gBlocks = byGroup.get(grp.id);
+        if (!gBlocks || gBlocks.size === 0) continue;
+        const grpNode = new THREE.Group();
+        grpNode.name = sanitizeNodeName(grp.name);
+        const built = buildMeshesForBlockSet(
+          gBlocks,
+          input.materials,
+          threeMatMap,
+          input.transform.pivot,
+          input.hiddenLayers,
+          sanitizeNodeName(grp.name),
+        );
+        for (const m of built.meshes) {
+          grpNode.add(m);
+          meshCount++;
+        }
+        triangleCount += built.triangles;
+        createdGeometries.push(...built.geometries);
+        root.add(grpNode);
+      }
+      if (unassigned.size > 0) {
+        const built = buildMeshesForBlockSet(
+          unassigned,
+          input.materials,
+          threeMatMap,
+          input.transform.pivot,
+          input.hiddenLayers,
+          'Base',
+        );
+        for (const m of built.meshes) {
+          root.add(m);
+          meshCount++;
+        }
+        triangleCount += built.triangles;
+        createdGeometries.push(...built.geometries);
+      }
+    } else {
+      const visibleBlocks = new Map<string, VoxelBlock>();
+      const hiddenGrpIds = new Set(input.groups.filter((g) => !g.visible).map((g) => g.id));
+      for (const [id, b] of workingBlocks.entries()) {
+        if (b.groupId && hiddenGrpIds.has(b.groupId)) continue;
+        visibleBlocks.set(id, b);
+      }
+      const built = buildMeshesForBlockSet(
+        visibleBlocks,
+        input.materials,
+        threeMatMap,
+        input.transform.pivot,
+        input.hiddenLayers,
+        sanitizeNodeName(input.projectName || 'Model'),
+      );
+      for (const m of built.meshes) {
+        root.add(m);
+        meshCount++;
+      }
+      triangleCount += built.triangles;
+      createdGeometries.push(...built.geometries);
+    }
+  }
+
+  // Connection points / sockets
+  if (options.includeConnectionPoints && input.anchors.length > 0) {
+    for (const anchor of input.anchors) {
+      const socket = new THREE.Object3D();
+      socket.name = `Socket_${sanitizeNodeName(anchor.label)}`;
+      const parentComp =
+        anchor.parentComponentId && componentNodeMap.has(anchor.parentComponentId)
+          ? componentById.get(anchor.parentComponentId) ?? null
+          : null;
+      const parentNode =
+        anchor.parentComponentId && componentNodeMap.has(anchor.parentComponentId)
+          ? componentNodeMap.get(anchor.parentComponentId)!
+          : root;
+
+      const refOrigin = parentComp ? parentComp.pivot : input.transform.pivot;
+      socket.position.set(
+        anchor.position.x - refOrigin.x,
+        anchor.position.y - refOrigin.y,
+        anchor.position.z - refOrigin.z,
+      );
+      if (anchor.rotation) {
+        socket.rotation.set(
+          THREE.MathUtils.degToRad(anchor.rotation.x),
+          THREE.MathUtils.degToRad(anchor.rotation.y),
+          THREE.MathUtils.degToRad(anchor.rotation.z),
+        );
+      }
+      if (options.embedExtensions) {
+        socket.userData.mythforgeAnchor = {
+          id: anchor.id,
+          kind: anchor.kind,
+          label: anchor.label,
+          direction: anchor.direction ?? null,
+        };
+      }
+      parentNode.add(socket);
+      anchorCount++;
+    }
+  }
+
+  let nodeCount = 0;
+  root.traverse(() => {
+    nodeCount++;
+  });
+
+  return {
+    root,
+    stats: {
+      nodeCount,
+      meshCount,
+      jointCount,
+      triangleCount,
+      anchorCount,
+      optimizedBlocksBefore,
+      optimizedBlocksAfter,
+    },
+    dispose: () => {
+      for (const g of createdGeometries) g.dispose();
+      for (const m of createdMats) m.dispose();
+    },
+  };
+}
+
+function ensureFileReaderPolyfill(): void {
+  if (typeof globalThis.FileReader !== 'undefined') return;
+  class NodeFileReader {
+    public result: ArrayBuffer | string | null = null;
+    public onloadend: (() => void) | null = null;
+    readAsArrayBuffer(blob: Blob): void {
+      blob.arrayBuffer().then((buf) => {
+        this.result = buf;
+        this.onloadend?.();
+      });
+    }
+    readAsDataURL(blob: Blob): void {
+      blob.arrayBuffer().then((buf) => {
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        const b64 =
+          typeof btoa === 'function'
+            ? btoa(binary)
+            : Buffer.from(buf).toString('base64');
+        const mime = blob.type || 'application/octet-stream';
+        this.result = `data:${mime};base64,${b64}`;
+        this.onloadend?.();
+      });
+    }
+  }
+  (globalThis as unknown as { FileReader: unknown }).FileReader = NodeFileReader;
+}
+
+export async function exportSceneToGltfOrGlb(
+  input: ExportSceneInput,
+  options: GltfExportOptions,
+): Promise<{ data: ArrayBuffer | Record<string, unknown>; stats: BuiltExportStats }> {
+  ensureFileReaderPolyfill();
+  const built = buildExportSceneGraph(input, options);
+  try {
+    const exporter = new GLTFExporter();
+    const data = await exporter.parseAsync(built.root, {
+      binary: options.format === 'glb',
+      trs: true,
+      onlyVisible: false,
+      includeCustomExtensions: options.embedExtensions,
+    });
+    return {
+      data: data as ArrayBuffer | Record<string, unknown>,
+      stats: built.stats,
+    };
+  } finally {
+    built.dispose();
+  }
+}
+
+export function createDefaultGltfOptions(profile: 'game' | 'web'): GltfExportOptions {
+  if (profile === 'web') {
+    return {
+      profile: 'web',
+      format: 'glb',
+      includeJoints: true,
+      includeConnectionPoints: true,
+      includePose: false,
+      scale: 1,
+      optimizeGeometry: true,
+      embedExtensions: true,
+    };
+  }
+  return {
+    profile: 'game',
+    format: 'glb',
+    includeJoints: true,
+    includeConnectionPoints: true,
+    includePose: false,
+    scale: 1,
+    optimizeGeometry: true,
+    embedExtensions: true,
+  };
+}

@@ -1,0 +1,149 @@
+import type {
+  EntityComponent,
+  EntityTemplateId,
+  StudioMode,
+  ToolId,
+  WorkspaceMode,
+} from '../types/voxel';
+import type { PoseMap } from '../entity/kinematics';
+import type { BlockMap } from '../voxel/voxelStore';
+
+export type TutorialActionEventType =
+  | 'created_humanoid'
+  | 'hovered_skeleton_part'
+  | 'selected_component'
+  | 'built_voxel'
+  | 'painted_or_material'
+  | 'toggled_visibility'
+  | 'framed_or_camera'
+  | 'moved_joint'
+  | 'reset_pose'
+  | 'saved_local'
+  | 'exported_mfs';
+
+export interface TutorialActionEvent {
+  type: TutorialActionEventType;
+  componentId?: string | null;
+  groupId?: string | null;
+}
+
+export interface TutorialVerificationSnapshot {
+  studioMode: StudioMode;
+  entityType: EntityTemplateId | null;
+  workspaceMode: WorkspaceMode;
+  activeTool: ToolId;
+  components: EntityComponent[];
+  selectedComponentId: string | null;
+  isolatedComponentId: string | null;
+  activeGroupId: string | null;
+  blockMap: BlockMap;
+  poseRotations: PoseMap;
+  newProjectModalVisible: boolean;
+  openModalVisible: boolean;
+  exportModalVisible: boolean;
+  hoveredComponentId: string | null;
+  milestones: Record<string, boolean>;
+  exploredPartIds: string[];
+}
+
+export interface TutorialSubCheck {
+  id: string;
+  label: string;
+  done: boolean;
+}
+
+export interface TutorialHighlightTarget {
+  /** CSS selector (typically data-testid) for the real UI control to highlight */
+  selector: string;
+  /** Short contextual label rendered next to the arrow */
+  label: string;
+  /** Preferred side to place the callout bubble */
+  placement?: 'top' | 'bottom' | 'left' | 'right';
+}
+
+export interface TutorialStepEvaluation {
+  completed: boolean;
+  subChecks: TutorialSubCheck[];
+  missingHint: string | null;
+  highlightTarget: TutorialHighlightTarget | null;
+  skeletonHighlightId: string | null;
+  skeletonSecondaryIds?: string[];
+  /** Optional hint to automatically open the right inspector tab when needed, never altering scene geometry */
+  suggestedInspectorTab?: 'selection' | 'entity' | 'groups' | 'asset' | null;
+}
+
+export interface TutorialStepDefinition {
+  id: string;
+  number: number;
+  title: string;
+  shortTitle: string;
+  explanation: string;
+  instruction: string;
+  tip: string;
+  illustrationId:
+    | 'create_humanoid'
+    | 'skeleton_anatomy'
+    | 'select_part'
+    | 'build_voxels'
+    | 'hide_show_parts'
+    | 'multi_part'
+    | 'paint_materials'
+    | 'assemble_view'
+    | 'test_joints'
+    | 'save_mfs';
+  uiTargetHint: string;
+  evaluate: (snapshot: TutorialVerificationSnapshot) => TutorialStepEvaluation;
+}
+
+export interface TutorialDefinition {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: 'Primeiros Passos' | 'Entity Studio · Humanoid' | 'Acabamento & Exportação';
+  estimatedMinutes: number;
+  beginnerFriendly: boolean;
+  steps: TutorialStepDefinition[];
+}
+
+export interface TutorialPersistedState {
+  activeTutorialId: string | null;
+  isRunning: boolean;
+  isMinimized: boolean;
+  currentStepIndex: number;
+  completedStepIds: string[];
+  stepMilestones: Record<string, Record<string, boolean>>;
+  exploredPartIdsByStep: Record<string, string[]>;
+  finishedTutorials: string[];
+  updatedAt: string;
+}
+
+export interface LearningCatalogItem {
+  id: string;
+  title: string;
+  category: 'Primeiros Passos' | 'Entity Studio · Humanoid' | 'Acabamento & Exportação';
+  summary: string;
+  kind: 'interactive' | 'guide';
+  tutorialId?: string;
+  freeConceptId?: string;
+  durationLabel: string;
+}
+
+export interface FreeLearningConcept {
+  id: string;
+  title: string;
+  question: string;
+  category: 'Modelagem Voxel' | 'Esqueleto & Partes' | 'Pintura & Exportação';
+  answer: string;
+  practicalTip: string;
+  whereInEditor: string;
+  relatedSelector?: string;
+  illustrationId:
+    | 'joint_concept'
+    | 'pivot_concept'
+    | 'part_selection'
+    | 'visibility_concept'
+    | 'voxel_vs_block'
+    | 'symmetry_concept'
+    | 'paint_materials'
+    | 'save_mfs';
+}
