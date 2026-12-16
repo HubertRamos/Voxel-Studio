@@ -26,11 +26,27 @@ import type {
   SpatialUnitConfig,
   StudioMode,
   ToolId,
+  TransformPivotMode,
+  TransformSnapSettings,
+  TransformSpace,
+  TransformToolMode,
   Vector3Tuple,
   VoxelBlock,
   VoxelCoord,
   WorkspaceMode,
 } from '../types/voxel';
+import {
+  applyTranslationDeltaToBlocks,
+  computeSelectionCenter,
+  DEFAULT_TRANSFORM_SNAP_SETTINGS,
+  getBlockEffectiveOrigin,
+  getBlockTransformOrIdentity,
+  hasBlockTransform,
+  isFreeTransformedBlockWithinBounds,
+  resetBlockTransform,
+  sanitizeScaleValue,
+  setBlockTransformFields,
+} from '../voxel/blockTransform';
 import {
   applyBuildBlock,
   applyEraseBlocks,
@@ -98,6 +114,7 @@ import {
   type CreateProjectOptions,
 } from '../project/mfsFormat';
 import type {
+  BlockGizmoPreview,
   GizmoMode,
   ViewportHitInfo,
   VoxelViewportEngine,
@@ -106,14 +123,16 @@ import {
   buildSkeletonFromComponents,
   cloneAnchorPoint,
   cloneComponent,
+  computeJointBindingDiagnostics,
   createEntityComponent,
-  filterBlockIdsForGroup,
-  findComponentByGroupId,
+  filterBlockIdsForComponent,
   getComponentDisplayName,
+  isGroupBoundToComponent,
   removeComponentFromHierarchy,
   reorderComponentAmongSiblings,
   reparentComponent,
   replaceComponentGeometry,
+  resolveBlockJointComponentId,
   restoreAllComponentsVisibility,
   setComponentsVisibility,
   syncGroupsWithComponents,
@@ -173,9 +192,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   const [selectedAnchorId, setSelectedAnchorId] = useState<string | null>(null);
   const [poseRotations, setPoseRotations] = useState<PoseMap>({});
   const [showSkeletonGuide, setShowSkeletonGuide] = useState<boolean>(true);
+  const [showGeometry, setShowGeometry] = useState<boolean>(true);
   const [showJoints, setShowJoints] = useState<boolean>(true);
   const [showGuides, setShowGuides] = useState<boolean>(true);
   const [showConnectionPoints, setShowConnectionPoints] = useState<boolean>(true);
+  const [showBindingLinks, setShowBindingLinks] = useState<boolean>(false);
   const [gizmoMode, setGizmoMode] = useState<GizmoMode>('translate');
 
   const [blockMap, setBlockMap] = useState<BlockMap>(() => createBlockMapFromList([]));
@@ -203,6 +224,18 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   const [buildSize, setBuildSizeState] = useState<BlockSize>({ w: 1, h: 1, d: 1 });
   const [snapMode, setSnapMode] = useState<FaceSnapMode>('cursor');
   const [proportionLock, setProportionLock] = useState<boolean>(false);
+
+  // Free 3D Block Transform state
+  const [blockGizmoMode, setBlockGizmoMode] = useState<TransformToolMode>('translate');
+  const [transformSpace, setTransformSpace] = useState<TransformSpace>('world');
+  const [pivotMode, setPivotMode] = useState<TransformPivotMode>('selection_center');
+  const [cursor3d, setCursor3d] = useState<Vector3Tuple>({ x: 0, y: 0, z: 0 });
+  const [customPivot, setCustomPivot] = useState<Vector3Tuple>({ x: 0, y: 0, z: 0 });
+  const [snapSettings, setSnapSettings] = useState<TransformSnapSettings>(
+    DEFAULT_TRANSFORM_SNAP_SETTINGS,
+  );
+  const [marqueeMode, setMarqueeMode] = useState<boolean>(false);
+  const [gizmoDragPreview, setGizmoDragPreview] = useState<BlockGizmoPreview | null>(null);
 
   const [activeColor, setActiveColor] = useState<string>(PRESET_PALETTE[7].hex);
   const [activeMaterialId, setActiveMaterialId] =
@@ -436,8 +469,13 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           }
         }
 
+        const activeSubGroup = isEntityActive
+          ? s.groups.find(
+              (g) => g.id === s.activeGroupId && isGroupBoundToComponent(g, activeComp),
+            ) ?? null
+          : null;
         const effectiveGroupId = isEntityActive
-          ? activeComp!.groupId
+          ? activeSubGroup?.id ?? activeComp!.groupId
           : s.activeGroupId;
 
         if (effectiveGroupId) {
@@ -461,16 +499,21 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           isEntityActive &&
           activeComp &&
           !hit.isGround &&
-          anchorBlock &&
-          anchorBlock.groupId &&
-          anchorBlock.groupId !== activeComp.groupId
+          anchorBlock
         ) {
-          const otherComp = findComponentByGroupId(s.components, anchorBlock.groupId);
-          const otherLabel = otherComp ? getComponentDisplayName(otherComp) : 'outra parte';
-          notifyError(
-            `Esta face pertence a "${otherLabel}". Use Selecionar (S) ou Alt+Clique para editar "${otherLabel}".`,
+          const anchorCompId = resolveBlockJointComponentId(
+            anchorBlock,
+            s.components,
+            s.groups,
           );
-          return;
+          if (anchorCompId !== null && anchorCompId !== activeComp.id) {
+            const otherComp = s.components.find((c) => c.id === anchorCompId);
+            const otherLabel = otherComp ? getComponentDisplayName(otherComp) : 'outra parte';
+            notifyError(
+              `Esta face pertence a "${otherLabel}". Use Selecionar (S) ou Alt+Clique para editar "${otherLabel}".`,
+            );
+            return;
+          }
         }
 
         if (
@@ -599,33 +642,41 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       if (!hitBlock) return;
 
       if (tool === 'select') {
-        if (isEntityActive) {
-          const hitComp = findComponentByGroupId(s.components, hitBlock.groupId);
-          if (hitComp && hitComp.id !== s.selectedComponentId) {
-            setSelectedComponentId(hitComp.id);
-            setSelectedAnchorId(null);
-            setActiveGroupId(hitComp.groupId);
-            setSelectedIds([hitBlock.id]);
-            notifyStatus(`Parte selecionada: ${getComponentDisplayName(hitComp)}`);
-            emitTutorialEvent({
-              type: 'selected_component',
-              componentId: hitComp.id,
-              groupId: hitComp.groupId,
-            });
-            return;
-          }
+        const hitCompId = resolveBlockJointComponentId(
+          hitBlock,
+          s.components,
+          s.groups,
+        );
+        const hitComp = hitCompId
+          ? s.components.find((c) => c.id === hitCompId) ?? null
+          : null;
+        if (isEntityActive && hitComp && hitComp.id !== s.selectedComponentId && !modifiers.shiftKey) {
+          setSelectedComponentId(hitComp.id);
+          setSelectedAnchorId(null);
+          const hitGroup = hitBlock.groupId
+            ? s.groups.find((g) => g.id === hitBlock.groupId)
+            : null;
+          setActiveGroupId(
+            hitGroup && isGroupBoundToComponent(hitGroup, hitComp)
+              ? hitGroup.id
+              : hitComp.groupId,
+          );
+          setSelectedIds([hitBlock.id]);
+          notifyStatus(`Parte selecionada: ${getComponentDisplayName(hitComp)}`);
+          emitTutorialEvent({
+            type: 'selected_component',
+            componentId: hitComp.id,
+            groupId: hitComp.groupId,
+          });
+          return;
         }
 
         if (modifiers.shiftKey) {
-          setSelectedIds((prev) => {
-            const base =
-              isEntityActive && activeComp
-                ? filterBlockIdsForGroup(s.blockMap, prev, activeComp.groupId)
-                : prev;
-            return base.includes(hitBlock.id)
-              ? base.filter((id) => id !== hitBlock.id)
-              : [...base, hitBlock.id];
-          });
+          setSelectedIds((prev) =>
+            prev.includes(hitBlock.id)
+              ? prev.filter((id) => id !== hitBlock.id)
+              : [...prev, hitBlock.id],
+          );
         } else {
           setSelectedIds((prev) =>
             prev.length === 1 && prev[0] === hitBlock.id ? [] : [hitBlock.id],
@@ -642,21 +693,31 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         return;
       }
 
+      const hitResolvedCompId = resolveBlockJointComponentId(
+        hitBlock,
+        s.components,
+        s.groups,
+      );
+
       if (isEntityActive) {
-        if (!activeComp) {
+        if (!activeComp && hitResolvedCompId !== null) {
           notifyError('Selecione uma parte do personagem para editar.');
           return;
         }
-        if (!activeComp.visible) {
+        if (activeComp && !activeComp.visible && hitResolvedCompId === activeComp.id) {
           notifyError(`A parte "${getComponentDisplayName(activeComp)}" está oculta.`);
           return;
         }
-        if (activeComp.locked) {
+        if (activeComp && activeComp.locked && hitResolvedCompId === activeComp.id) {
           notifyError(`A parte "${getComponentDisplayName(activeComp)}" está bloqueada.`);
           return;
         }
-        if (hitBlock.groupId !== activeComp.groupId) {
-          const otherComp = findComponentByGroupId(s.components, hitBlock.groupId);
+        if (
+          activeComp &&
+          hitResolvedCompId !== null &&
+          hitResolvedCompId !== activeComp.id
+        ) {
+          const otherComp = s.components.find((c) => c.id === hitResolvedCompId);
           const otherLabel = otherComp ? getComponentDisplayName(otherComp) : 'outra parte';
           notifyError(
             `Este bloco pertence a "${otherLabel}". Selecione "${otherLabel}" (S ou Alt+Clique) para editá-lo.`,
@@ -674,8 +735,14 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       for (const hid of s.hiddenGroupIds) guardGroupIds.add(hid);
 
       const scopedSelectedIds =
-        isEntityActive && activeComp
-          ? filterBlockIdsForGroup(s.blockMap, s.selectedIds, activeComp.groupId)
+        isEntityActive && activeComp && hitResolvedCompId === activeComp.id
+          ? filterBlockIdsForComponent(
+              s.blockMap,
+              s.selectedIds,
+              activeComp.id,
+              s.components,
+              s.groups,
+            )
           : s.selectedIds;
 
       const allowSymmetryEdit =
@@ -924,10 +991,10 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     return components.find((c) => c.id === selectedComponentId) ?? null;
   }, [components, selectedComponentId, studioMode]);
 
-  const effectiveSelectedIds = useMemo(() => {
-    if (!activeEntityComponent) return selectedIds;
-    return filterBlockIdsForGroup(blockMap, selectedIds, activeEntityComponent.groupId);
-  }, [activeEntityComponent, blockMap, selectedIds]);
+  const effectiveSelectedIds = useMemo(
+    () => selectedIds.filter((id) => blockMap.has(id)),
+    [blockMap, selectedIds],
+  );
 
   // Selection Inspector Operations
   const primarySelectedBlock: VoxelBlock | null = useMemo(() => {
@@ -944,6 +1011,34 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         );
         return;
       }
+
+      if (
+        (field === 'x' || field === 'y' || field === 'z') &&
+        (hasBlockTransform(primarySelectedBlock) || !Number.isInteger(rawValue))
+      ) {
+        const curOrigin = getBlockEffectiveOrigin(primarySelectedBlock);
+        const delta = rawValue - curOrigin[field];
+        const nextMap = cloneBlockMap(blockMap);
+        let changed = false;
+        const targets = effectiveSelectedIds.length > 0 ? effectiveSelectedIds : [primarySelectedBlock.id];
+        for (const id of targets) {
+          const blk = nextMap.get(id);
+          if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+          const o = getBlockEffectiveOrigin(blk);
+          const updated = setBlockTransformFields(blk, {
+            origin: { ...o, [field]: o[field] + delta },
+          });
+          if (isFreeTransformedBlockWithinBounds(updated)) {
+            nextMap.set(id, updated);
+            changed = true;
+          }
+        }
+        if (changed) {
+          commitSceneMutation(nextMap, groups, layers, materials, effectiveSelectedIds);
+        }
+        return;
+      }
+
       const patch: Partial<Pick<VoxelBlock, 'x' | 'y' | 'z' | 'w' | 'h' | 'd'>> = {};
 
       if (field === 'x' || field === 'y' || field === 'z') {
@@ -995,8 +1090,10 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       commitSceneMutation,
       effectiveSelectedIds,
       groups,
+      isBlockLocked,
       layers,
       lockedGroupIds,
+      lockedLayerIds,
       materials,
       notifyError,
       primarySelectedBlock,
@@ -1014,6 +1111,35 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         );
         return;
       }
+
+      const anyTransformed = effectiveSelectedIds.some((id) => {
+        const b = blockMap.get(id);
+        return b ? hasBlockTransform(b) : false;
+      });
+
+      if (anyTransformed || !Number.isInteger(dx) || !Number.isInteger(dy) || !Number.isInteger(dz)) {
+        const nextMap = cloneBlockMap(blockMap);
+        const targets: VoxelBlock[] = [];
+        for (const id of effectiveSelectedIds) {
+          const b = nextMap.get(id);
+          if (b && !isBlockLocked(b, lockedGroupIds, lockedLayerIds)) {
+            targets.push(b);
+          }
+        }
+        const moved = applyTranslationDeltaToBlocks(targets, { x: dx, y: dy, z: dz });
+        let changed = false;
+        for (const b of moved) {
+          if (isFreeTransformedBlockWithinBounds(b)) {
+            nextMap.set(b.id, b);
+            changed = true;
+          }
+        }
+        if (changed) {
+          commitSceneMutation(nextMap, groups, layers, materials, effectiveSelectedIds);
+        }
+        return;
+      }
+
       const allowSymmetry =
         symmetryX &&
         (!activeEntityComponent ||
@@ -1038,13 +1164,273 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       commitSceneMutation,
       effectiveSelectedIds,
       groups,
+      isBlockLocked,
       layers,
       lockedGroupIds,
+      lockedLayerIds,
       materials,
       notifyError,
       symmetryX,
     ],
   );
+
+  const commitFreeBlockTransforms = useCallback(
+    (updatedBlocks: VoxelBlock[]) => {
+      if (updatedBlocks.length === 0) return;
+      const s = stateRef.current;
+      const nextMap = cloneBlockMap(s.blockMap);
+      let changed = false;
+      for (const blk of updatedBlocks) {
+        const existing = nextMap.get(blk.id);
+        if (!existing || isBlockLocked(existing, s.lockedGroupIds, s.lockedLayerIds)) continue;
+        if (!isFreeTransformedBlockWithinBounds(blk)) {
+          notifyError('Transformação fora dos limites permitidos da área de trabalho.');
+          return;
+        }
+        nextMap.set(blk.id, blk);
+        changed = true;
+      }
+      if (changed) {
+        commitSceneMutation(nextMap, s.groups, s.layers, s.materials, s.selectedIds);
+      }
+    },
+    [commitSceneMutation, isBlockLocked, notifyError],
+  );
+
+  const updateSelectedTransform = useCallback(
+    (kind: 'pos' | 'rot' | 'scale', axis: 'x' | 'y' | 'z', rawValue: number) => {
+      if (!primarySelectedBlock || !Number.isFinite(rawValue)) return;
+      if (activeEntityComponent && (!activeEntityComponent.visible || activeEntityComponent.locked)) {
+        notifyError(
+          `A parte "${getComponentDisplayName(activeEntityComponent)}" não pode ser editada agora.`,
+        );
+        return;
+      }
+
+      const curOrigin = getBlockEffectiveOrigin(primarySelectedBlock);
+      const curTransform = getBlockTransformOrIdentity(primarySelectedBlock);
+      const targets =
+        effectiveSelectedIds.length > 0 ? effectiveSelectedIds : [primarySelectedBlock.id];
+      const nextMap = cloneBlockMap(blockMap);
+      let changed = false;
+
+      if (kind === 'pos') {
+        const delta = rawValue - curOrigin[axis];
+        for (const id of targets) {
+          const blk = nextMap.get(id);
+          if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+          const o = getBlockEffectiveOrigin(blk);
+          const updated = setBlockTransformFields(blk, {
+            origin: { ...o, [axis]: o[axis] + delta },
+          });
+          if (isFreeTransformedBlockWithinBounds(updated)) {
+            nextMap.set(id, updated);
+            changed = true;
+          }
+        }
+      } else if (kind === 'rot') {
+        const delta = rawValue - curTransform.rotation[axis];
+        for (const id of targets) {
+          const blk = nextMap.get(id);
+          if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+          const t = getBlockTransformOrIdentity(blk);
+          const updated = setBlockTransformFields(blk, {
+            rotation: { ...t.rotation, [axis]: t.rotation[axis] + delta },
+          });
+          if (isFreeTransformedBlockWithinBounds(updated)) {
+            nextMap.set(id, updated);
+            changed = true;
+          }
+        }
+      } else if (kind === 'scale') {
+        const safeNext = sanitizeScaleValue(rawValue);
+        const ratio = safeNext / Math.max(0.05, curTransform.scale[axis]);
+        for (const id of targets) {
+          const blk = nextMap.get(id);
+          if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+          const t = getBlockTransformOrIdentity(blk);
+          const nextScale = proportionLock
+            ? {
+                x: sanitizeScaleValue(t.scale.x * ratio),
+                y: sanitizeScaleValue(t.scale.y * ratio),
+                z: sanitizeScaleValue(t.scale.z * ratio),
+              }
+            : {
+                ...t.scale,
+                [axis]: id === primarySelectedBlock.id ? safeNext : sanitizeScaleValue(t.scale[axis] * ratio),
+              };
+          const updated = setBlockTransformFields(blk, { scale: nextScale });
+          if (isFreeTransformedBlockWithinBounds(updated)) {
+            nextMap.set(id, updated);
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        commitSceneMutation(nextMap, groups, layers, materials, effectiveSelectedIds);
+      }
+    },
+    [
+      activeEntityComponent,
+      blockMap,
+      commitSceneMutation,
+      effectiveSelectedIds,
+      groups,
+      isBlockLocked,
+      layers,
+      lockedGroupIds,
+      lockedLayerIds,
+      materials,
+      notifyError,
+      primarySelectedBlock,
+      proportionLock,
+    ],
+  );
+
+  const resetSelectedTransform = useCallback(() => {
+    if (effectiveSelectedIds.length === 0) return;
+    const nextMap = cloneBlockMap(blockMap);
+    let changed = false;
+    for (const id of effectiveSelectedIds) {
+      const blk = nextMap.get(id);
+      if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+      if (hasBlockTransform(blk)) {
+        nextMap.set(id, resetBlockTransform(blk));
+        changed = true;
+      }
+    }
+    if (changed) {
+      commitSceneMutation(nextMap, groups, layers, materials, effectiveSelectedIds);
+      notifyStatus('Transformação 3D redefinida.');
+    }
+  }, [
+    blockMap,
+    commitSceneMutation,
+    effectiveSelectedIds,
+    groups,
+    isBlockLocked,
+    layers,
+    lockedGroupIds,
+    lockedLayerIds,
+    materials,
+    notifyStatus,
+  ]);
+
+  const handleMarqueeSelect = useCallback(
+    (hitIds: string[], additive: boolean) => {
+      const s = stateRef.current;
+      const isEntityActive = s.studioMode === 'entity' && s.components.length > 0;
+      const activeComp =
+        isEntityActive && s.selectedComponentId
+          ? s.components.find((c) => c.id === s.selectedComponentId) ?? null
+          : null;
+
+      let scopedHits = hitIds.filter((id) => {
+        const b = s.blockMap.get(id);
+        return Boolean(b && !isBlockLocked(b, s.lockedGroupIds, s.lockedLayerIds));
+      });
+
+      if (isEntityActive && activeComp) {
+        const sameCompHits = filterBlockIdsForComponent(
+          s.blockMap,
+          scopedHits,
+          activeComp.id,
+          s.components,
+          s.groups,
+        );
+        if (sameCompHits.length > 0 || scopedHits.length === 0) {
+          scopedHits = sameCompHits;
+        } else if (!additive) {
+          // Switch active part if marquee cleanly hit another bound part
+          const firstBlk = s.blockMap.get(scopedHits[0]);
+          const hitCompId = firstBlk
+            ? resolveBlockJointComponentId(firstBlk, s.components, s.groups)
+            : null;
+          const hitComp = hitCompId
+            ? s.components.find((c) => c.id === hitCompId) ?? null
+            : null;
+          if (hitComp) {
+            setSelectedComponentId(hitComp.id);
+            setActiveGroupId(hitComp.groupId);
+            scopedHits = filterBlockIdsForComponent(
+              s.blockMap,
+              scopedHits,
+              hitComp.id,
+              s.components,
+              s.groups,
+            );
+          }
+        }
+      }
+
+      if (additive) {
+        setSelectedIds((prev) => {
+          const merged = new Set(prev);
+          for (const id of scopedHits) merged.add(id);
+          return Array.from(merged);
+        });
+      } else {
+        setSelectedIds(scopedHits);
+      }
+
+      if (scopedHits.length > 0) {
+        notifyStatus(`${scopedHits.length} bloco(s) selecionados por área.`);
+      }
+    },
+    [isBlockLocked, notifyStatus],
+  );
+
+  const deselectBlockId = useCallback((blockId: string) => {
+    setSelectedIds((prev) => prev.filter((id) => id !== blockId));
+  }, []);
+
+  const clearBlockSelection = useCallback(() => {
+    setSelectedIds([]);
+  }, []);
+
+  const snapCursor3dToSelection = useCallback(() => {
+    const selected: VoxelBlock[] = [];
+    for (const id of effectiveSelectedIds) {
+      const b = blockMap.get(id);
+      if (b) selected.push(b);
+    }
+    const center =
+      selected.length > 0 ? computeSelectionCenter(selected) : { x: 0, y: 0, z: 0 };
+    const rounded = {
+      x: Math.round(center.x * 100) / 100,
+      y: Math.round(center.y * 100) / 100,
+      z: Math.round(center.z * 100) / 100,
+    };
+    setCursor3d(rounded);
+    notifyStatus(`Cursor 3D posicionado em (${rounded.x}, ${rounded.y}, ${rounded.z}).`);
+  }, [blockMap, effectiveSelectedIds, notifyStatus]);
+
+  const snapCustomPivotToSelection = useCallback(() => {
+    const selected: VoxelBlock[] = [];
+    for (const id of effectiveSelectedIds) {
+      const b = blockMap.get(id);
+      if (b) selected.push(b);
+    }
+    const center =
+      selected.length > 0 ? computeSelectionCenter(selected) : { x: 0, y: 0, z: 0 };
+    const rounded = {
+      x: Math.round(center.x * 100) / 100,
+      y: Math.round(center.y * 100) / 100,
+      z: Math.round(center.z * 100) / 100,
+    };
+    setCustomPivot(rounded);
+    notifyStatus(`Pivô customizado em (${rounded.x}, ${rounded.y}, ${rounded.z}).`);
+  }, [blockMap, effectiveSelectedIds, notifyStatus]);
+
+  const selectTransformGizmoTool = useCallback((mode: TransformToolMode) => {
+    setBlockGizmoMode(mode);
+    if (stateRef.current.workspaceMode === 'sculpt') {
+      setActiveTool('select');
+    } else if (stateRef.current.workspaceMode === 'pivot' && mode !== 'scale') {
+      setGizmoMode(mode);
+    }
+  }, []);
 
   const stepSelectedSize = useCallback(
     (axis: 'w' | 'h' | 'd', delta: number) => {
@@ -1063,7 +1449,16 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         );
         return;
       }
-      const targetGroupId = activeEntityComponent ? activeEntityComponent.groupId : activeGroupId;
+      const activeBoundSubGroup =
+        activeEntityComponent &&
+        groups.find(
+          (g) =>
+            g.id === activeGroupId &&
+            isGroupBoundToComponent(g, activeEntityComponent),
+        );
+      const targetGroupId = activeEntityComponent
+        ? activeBoundSubGroup?.id ?? activeEntityComponent.groupId
+        : activeGroupId;
       const pos = computeFacePlacement({
         isGround: false,
         hitCell: {
@@ -1792,11 +2187,21 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       setSelectedComponentId(componentId);
       setSelectedAnchorId(null);
       if (componentId) {
-        const comp = stateRef.current.components.find((c) => c.id === componentId);
+        const s = stateRef.current;
+        const comp = s.components.find((c) => c.id === componentId);
         if (comp) {
-          setActiveGroupId(comp.groupId);
+          const curGrp = s.groups.find((g) => g.id === s.activeGroupId);
+          if (!isGroupBoundToComponent(curGrp, comp)) {
+            setActiveGroupId(comp.groupId);
+          }
           setSelectedIds((prev) =>
-            filterBlockIdsForGroup(stateRef.current.blockMap, prev, comp.groupId),
+            filterBlockIdsForComponent(
+              s.blockMap,
+              prev,
+              comp.id,
+              s.components,
+              s.groups,
+            ),
           );
           emitTutorialEvent({
             type: 'selected_component',
@@ -2069,18 +2474,23 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       if (!comp) return;
       const ids: string[] = [];
       for (const blk of blockMap.values()) {
-        if (blk.groupId === comp.groupId) ids.push(blk.id);
+        if (resolveBlockJointComponentId(blk, components, groups) === comp.id) {
+          ids.push(blk.id);
+        }
       }
       setSelectedComponentId(comp.id);
-      setActiveGroupId(comp.groupId);
+      const curGrp = groups.find((g) => g.id === activeGroupId);
+      if (!isGroupBoundToComponent(curGrp, comp)) {
+        setActiveGroupId(comp.groupId);
+      }
       setSelectedIds(ids);
-      notifyStatus(`${ids.length} bloco(s) na parte "${comp.name}".`);
+      notifyStatus(`${ids.length} bloco(s) vinculados à parte "${comp.name}".`);
     },
-    [blockMap, components, notifyStatus],
+    [activeGroupId, blockMap, components, groups, notifyStatus],
   );
 
   const assignSelectedToComponent = useCallback(
-    (componentId: string) => {
+    (componentId: string, targetGroupId?: string) => {
       const comp = components.find((c) => c.id === componentId);
       if (!comp) return;
       if (comp.locked) {
@@ -2091,11 +2501,14 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         notifyError('Selecione blocos antes de associar à parte.');
         return;
       }
+      const nextGroupId = targetGroupId ?? comp.groupId;
       const nextMap = new Map(blockMap);
       for (const id of selectedIds) {
         const blk = nextMap.get(id);
         if (blk) {
-          nextMap.set(id, { ...blk, groupId: comp.groupId });
+          const updated: VoxelBlock = { ...blk, groupId: nextGroupId };
+          delete updated.jointComponentId;
+          nextMap.set(id, updated);
         }
       }
       commitSceneMutation(
@@ -2116,6 +2529,369 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       components,
       groups,
       layers,
+      materials,
+      notifyError,
+      notifyStatus,
+      selectedIds,
+    ],
+  );
+
+  // Anatomical Sub-Groups & Flexible Joint Binding Operations
+  const createAnatomicalSubGroup = useCallback(
+    (componentId: string, name?: string) => {
+      const comp = components.find((c) => c.id === componentId);
+      if (!comp) return;
+      const existingCount = groups.filter((g) =>
+        isGroupBoundToComponent(g, comp),
+      ).length;
+      const id = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const nextGroup: MfsGroup = {
+        id,
+        name:
+          (name || `${getComponentDisplayName(comp)} · Subgrupo ${existingCount}`).trim(),
+        parentId: comp.groupId,
+        visible: true,
+        locked: false,
+        layerId: activeLayerId,
+        role: 'anatomical_subgroup',
+        jointComponentId: comp.id,
+      };
+      const nextGroups = [...groups, nextGroup];
+      setActiveGroupId(id);
+      commitSceneMutation(
+        blockMap,
+        nextGroups,
+        layers,
+        materials,
+        selectedIds,
+        components,
+        anchors,
+      );
+      notifyStatus(
+        `Subgrupo anatômico "${nextGroup.name}" vinculado a "${getComponentDisplayName(comp)}".`,
+      );
+    },
+    [
+      activeLayerId,
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      components,
+      groups,
+      layers,
+      materials,
+      notifyStatus,
+      selectedIds,
+    ],
+  );
+
+  const bindGroupToComponent = useCallback(
+    (groupId: string, componentId: string | null) => {
+      const targetGrp = groups.find((g) => g.id === groupId);
+      if (!targetGrp) return;
+      const comp = componentId
+        ? components.find((c) => c.id === componentId) ?? null
+        : null;
+      const nextGroups = groups.map((g) => {
+        if (g.id !== groupId) return g;
+        const next: MfsGroup = {
+          ...g,
+          jointComponentId: comp ? comp.id : null,
+        };
+        if (comp && next.secondaryJointComponentId === comp.id) {
+          next.secondaryJointComponentId = null;
+          next.secondaryWeight = 0;
+        }
+        return next;
+      });
+      commitSceneMutation(
+        blockMap,
+        nextGroups,
+        layers,
+        materials,
+        selectedIds,
+        components,
+        anchors,
+      );
+      notifyStatus(
+        comp
+          ? `Grupo "${targetGrp.name}" vinculado a "${getComponentDisplayName(comp)}".`
+          : `Grupo "${targetGrp.name}" desvinculado (estático/independente).`,
+      );
+    },
+    [
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      components,
+      groups,
+      layers,
+      materials,
+      notifyStatus,
+      selectedIds,
+    ],
+  );
+
+  const setGroupSecondaryBinding = useCallback(
+    (
+      groupId: string,
+      secondaryComponentId: string | null,
+      secondaryWeight = 0.35,
+    ) => {
+      const clampedWeight = Math.max(0, Math.min(1, secondaryWeight));
+      const nextGroups = groups.map((g) => {
+        if (g.id !== groupId) return g;
+        if (!secondaryComponentId || secondaryComponentId === g.jointComponentId) {
+          return {
+            ...g,
+            secondaryJointComponentId: null,
+            secondaryWeight: 0,
+          };
+        }
+        return {
+          ...g,
+          secondaryJointComponentId: secondaryComponentId,
+          secondaryWeight: clampedWeight,
+        };
+      });
+      commitSceneMutation(
+        blockMap,
+        nextGroups,
+        layers,
+        materials,
+        selectedIds,
+        components,
+        anchors,
+      );
+    },
+    [
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      components,
+      groups,
+      layers,
+      materials,
+      selectedIds,
+    ],
+  );
+
+  const bindSelectedBlocksToComponent = useCallback(
+    (componentId: string | null | 'inherit') => {
+      if (selectedIds.length === 0) {
+        notifyError('Selecione um ou mais blocos para alterar o vínculo.');
+        return;
+      }
+      const nextMap = cloneBlockMap(blockMap);
+      let changed = false;
+      for (const id of selectedIds) {
+        const blk = nextMap.get(id);
+        if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+        const updated: VoxelBlock = { ...blk };
+        if (componentId === 'inherit') {
+          delete updated.jointComponentId;
+        } else {
+          updated.jointComponentId = componentId;
+          if (componentId && updated.secondaryJointComponentId === componentId) {
+            updated.secondaryJointComponentId = null;
+            updated.secondaryWeight = 0;
+          }
+        }
+        nextMap.set(id, updated);
+        changed = true;
+      }
+      if (!changed) return;
+      commitSceneMutation(
+        nextMap,
+        groups,
+        layers,
+        materials,
+        selectedIds,
+        components,
+        anchors,
+      );
+      if (componentId === null) {
+        notifyStatus(`${selectedIds.length} bloco(s) desvinculado(s) do esqueleto.`);
+      } else if (componentId === 'inherit') {
+        notifyStatus(`${selectedIds.length} bloco(s) herdando o vínculo do grupo.`);
+      } else {
+        const comp = components.find((c) => c.id === componentId);
+        notifyStatus(
+          `${selectedIds.length} bloco(s) vinculado(s) diretamente a "${comp ? getComponentDisplayName(comp) : componentId}".`,
+        );
+      }
+    },
+    [
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      components,
+      groups,
+      isBlockLocked,
+      layers,
+      lockedGroupIds,
+      lockedLayerIds,
+      materials,
+      notifyError,
+      notifyStatus,
+      selectedIds,
+    ],
+  );
+
+  const setSelectedBlocksSecondaryBinding = useCallback(
+    (secondaryComponentId: string | null, secondaryWeight = 0.35) => {
+      if (selectedIds.length === 0) return;
+      const clampedWeight = Math.max(0, Math.min(1, secondaryWeight));
+      const nextMap = cloneBlockMap(blockMap);
+      let changed = false;
+      for (const id of selectedIds) {
+        const blk = nextMap.get(id);
+        if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+        const primaryId = resolveBlockJointComponentId(blk, components, groups);
+        const updated: VoxelBlock = { ...blk };
+        if (!secondaryComponentId || secondaryComponentId === primaryId) {
+          updated.secondaryJointComponentId = null;
+          updated.secondaryWeight = 0;
+        } else {
+          updated.secondaryJointComponentId = secondaryComponentId;
+          updated.secondaryWeight = clampedWeight;
+        }
+        nextMap.set(id, updated);
+        changed = true;
+      }
+      if (!changed) return;
+      commitSceneMutation(
+        nextMap,
+        groups,
+        layers,
+        materials,
+        selectedIds,
+        components,
+        anchors,
+      );
+    },
+    [
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      components,
+      groups,
+      isBlockLocked,
+      layers,
+      lockedGroupIds,
+      lockedLayerIds,
+      materials,
+      selectedIds,
+    ],
+  );
+
+  const transferSelectedBlocksToGroup = useCallback(
+    (groupId: string) => {
+      const grp = groups.find((g) => g.id === groupId);
+      if (!grp) return;
+      if (selectedIds.length === 0) {
+        notifyError('Selecione blocos antes de transferir para um grupo.');
+        return;
+      }
+      const nextMap = cloneBlockMap(blockMap);
+      let changed = false;
+      for (const id of selectedIds) {
+        const blk = nextMap.get(id);
+        if (!blk || isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) continue;
+        const updated: VoxelBlock = { ...blk, groupId: grp.id };
+        delete updated.jointComponentId;
+        nextMap.set(id, updated);
+        changed = true;
+      }
+      if (!changed) return;
+      setActiveGroupId(grp.id);
+      commitSceneMutation(
+        nextMap,
+        groups,
+        layers,
+        materials,
+        selectedIds,
+        components,
+        anchors,
+      );
+      notifyStatus(`${selectedIds.length} bloco(s) transferido(s) para "${grp.name}".`);
+    },
+    [
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      components,
+      groups,
+      isBlockLocked,
+      layers,
+      lockedGroupIds,
+      lockedLayerIds,
+      materials,
+      notifyError,
+      notifyStatus,
+      selectedIds,
+    ],
+  );
+
+  const splitSelectedBlocksToSubGroup = useCallback(
+    (componentId: string | null, name?: string) => {
+      if (selectedIds.length === 0) {
+        notifyError('Selecione blocos para criar um novo subgrupo anatômico.');
+        return;
+      }
+      const comp = componentId
+        ? components.find((c) => c.id === componentId) ?? null
+        : null;
+      const id = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const nextGroup: MfsGroup = {
+        id,
+        name:
+          (
+            name ||
+            (comp
+              ? `${getComponentDisplayName(comp)} · Detalhe`
+              : `Grupo Independente ${groups.length + 1}`)
+          ).trim(),
+        parentId: comp ? comp.groupId : null,
+        visible: true,
+        locked: false,
+        layerId: activeLayerId,
+        role: 'anatomical_subgroup',
+        jointComponentId: comp ? comp.id : null,
+      };
+      const nextGroups = [...groups, nextGroup];
+      const nextMap = cloneBlockMap(blockMap);
+      for (const sid of selectedIds) {
+        const blk = nextMap.get(sid);
+        if (blk && !isBlockLocked(blk, lockedGroupIds, lockedLayerIds)) {
+          const updated: VoxelBlock = { ...blk, groupId: id };
+          delete updated.jointComponentId;
+          nextMap.set(sid, updated);
+        }
+      }
+      setActiveGroupId(id);
+      commitSceneMutation(
+        nextMap,
+        nextGroups,
+        layers,
+        materials,
+        selectedIds,
+        components,
+        anchors,
+      );
+      notifyStatus(`Subgrupo "${nextGroup.name}" criado com ${selectedIds.length} bloco(s).`);
+    },
+    [
+      activeLayerId,
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      components,
+      groups,
+      isBlockLocked,
+      layers,
+      lockedGroupIds,
+      lockedLayerIds,
       materials,
       notifyError,
       notifyStatus,
@@ -2214,11 +2990,12 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       });
       const sourceBlocks: VoxelBlock[] = [];
       for (const blk of blockMap.values()) {
-        if (blk.groupId === source.groupId) {
+        if (resolveBlockJointComponentId(blk, components, groups) === source.id) {
           sourceBlocks.push({
             ...blk,
             id: generateBlockId(),
             groupId: clonedComp.groupId,
+            jointComponentId: clonedComp.id,
           });
         }
       }
@@ -2258,7 +3035,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       if (!source) return;
       const sourceBlocks: VoxelBlock[] = [];
       for (const blk of blockMap.values()) {
-        if (blk.groupId === source.groupId) {
+        if (resolveBlockJointComponentId(blk, components, groups) === source.id) {
           sourceBlocks.push(blk);
         }
       }
@@ -2316,11 +3093,15 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             : null,
         });
 
-      const mirroredBlocks = sourceBlocks.map((blk) => ({
-        ...mirrorBlockAcrossX(blk),
-        id: generateBlockId(),
-        groupId: targetComp.groupId,
-      }));
+      const mirroredBlocks = sourceBlocks.map((blk) => {
+        const mirrored = {
+          ...mirrorBlockAcrossX(blk),
+          id: generateBlockId(),
+          groupId: targetComp.groupId,
+        };
+        delete mirrored.jointComponentId;
+        return mirrored;
+      });
 
       const nextMap = replaceComponentGeometry(blockMap, targetComp.groupId, mirroredBlocks);
       const nextComps = target ? components : [...components, targetComp];
@@ -2356,7 +3137,12 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         notifyError(`A parte "${comp.name}" está bloqueada.`);
         return;
       }
-      const nextMap = replaceComponentGeometry(blockMap, comp.groupId, []);
+      const nextMap = cloneBlockMap(blockMap);
+      for (const [id, blk] of nextMap.entries()) {
+        if (resolveBlockJointComponentId(blk, components, groups) === comp.id) {
+          nextMap.delete(id);
+        }
+      }
       commitSceneMutation(
         nextMap,
         groups,
@@ -2532,7 +3318,9 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       if (!comp) return;
       const partBlocks: VoxelBlock[] = [];
       for (const b of blockMap.values()) {
-        if (b.groupId === comp.groupId) partBlocks.push(b);
+        if (resolveBlockJointComponentId(b, components, groups) === comp.id) {
+          partBlocks.push(b);
+        }
       }
       let nextPivot: Vector3Tuple;
       if (partBlocks.length > 0) {
@@ -2555,7 +3343,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       updateComponentPivot(componentId, nextPivot);
       notifyStatus(`Pivô de "${comp.name}" centralizado.`);
     },
-    [blockMap, components, notifyStatus, updateComponentPivot],
+    [blockMap, components, groups, notifyStatus, updateComponentPivot],
   );
 
   const setJointPoseRotation = useCallback(
@@ -2763,6 +3551,8 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       setWorkspaceMode('sculpt');
       setActiveTool(isEntity ? 'select' : 'build');
       setShowJoints(true);
+      setShowGeometry(true);
+      setShowBindingLinks(false);
       setShowConnectionPoints(!isEntity);
       setShowGuides(true);
 
@@ -2922,6 +3712,8 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       setWorkspaceMode('sculpt');
       setActiveTool(isEntity ? 'select' : 'build');
       setShowJoints(true);
+      setShowGeometry(true);
+      setShowBindingLinks(false);
       setShowConnectionPoints(!isEntity);
       setShowGuides(true);
 
@@ -3307,12 +4099,36 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         return;
       }
 
+      if (e.key === 'Escape') {
+        if (engineRef.current?.cancelActiveGizmoDrag()) {
+          notifyStatus('Transformação 3D cancelada.');
+          return;
+        }
+        if (marqueeMode) {
+          setMarqueeMode(false);
+          return;
+        }
+        if (stateRef.current.selectedIds.length > 0) {
+          setSelectedIds([]);
+          return;
+        }
+      }
+
       if (!isMod && !e.altKey) {
         switch (e.key.toLowerCase()) {
+          case 'w':
+            selectTransformGizmoTool('translate');
+            break;
+          case 'e':
+            selectTransformGizmoTool('rotate');
+            break;
+          case 'r':
+            selectTransformGizmoTool('scale');
+            break;
           case 'b':
             setActiveTool('build');
             break;
-          case 'e':
+          case 'q':
             setActiveTool('erase');
             break;
           case 's':
@@ -3327,7 +4143,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           case 'g':
             setActiveTool('move');
             break;
-          case 'r':
+          case 't':
             setActiveTool('resize');
             break;
           case 'v':
@@ -3342,6 +4158,9 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           case 'x':
             setActiveTool('mirror');
             break;
+          case 'l':
+            setTransformSpace((prev) => (prev === 'world' ? 'local' : 'world'));
+            break;
           case 'm':
             setSymmetryX((prev) => !prev);
             break;
@@ -3354,7 +4173,17 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [deleteSelectedBlocks, duplicateSelected, frameModel, redo, saveLocalProject, undo]);
+  }, [
+    deleteSelectedBlocks,
+    duplicateSelected,
+    frameModel,
+    marqueeMode,
+    notifyStatus,
+    redo,
+    saveLocalProject,
+    selectTransformGizmoTool,
+    undo,
+  ]);
 
   // Sync reactive state into Three.js Viewport Engine
   useEffect(() => {
@@ -3363,8 +4192,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       materials,
       hiddenGroups: hiddenGroupIds,
       hiddenLayers: hiddenLayerIds,
+      lockedGroups: lockedGroupIds,
+      lockedLayers: lockedLayerIds,
+      groups,
     });
-  }, [blockMap, hiddenGroupIds, hiddenLayerIds, materials]);
+  }, [blockMap, groups, hiddenGroupIds, hiddenLayerIds, lockedGroupIds, lockedLayerIds, materials]);
 
   useEffect(() => {
     engineRef.current?.setTool(activeTool);
@@ -3391,6 +4223,28 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   }, [selectedIds]);
 
   useEffect(() => {
+    engineRef.current?.setFreeTransformConfig({
+      mode: blockGizmoMode,
+      space: transformSpace,
+      pivotMode,
+      cursor3d,
+      customPivot,
+      proportionalScale: proportionLock,
+      snapSettings,
+      marqueeMode,
+    });
+  }, [
+    blockGizmoMode,
+    cursor3d,
+    customPivot,
+    marqueeMode,
+    pivotMode,
+    proportionLock,
+    snapSettings,
+    transformSpace,
+  ]);
+
+  useEffect(() => {
     engineRef.current?.setProjectionMode(projectionMode);
   }, [projectionMode]);
 
@@ -3406,26 +4260,32 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     engineRef.current?.syncEntityState({
       workspaceMode,
       components,
+      groups,
       poseRotations,
       selectedComponentId,
       isolatedComponentId,
       anchors,
       selectedAnchorId,
       showSkeletonGuide,
+      showGeometry,
       showJoints,
       showGuides,
       showConnectionPoints,
+      showBindingLinks,
       gizmoMode,
     });
   }, [
     anchors,
     components,
     gizmoMode,
+    groups,
     isolatedComponentId,
     poseRotations,
     selectedAnchorId,
     selectedComponentId,
+    showBindingLinks,
     showConnectionPoints,
+    showGeometry,
     showGuides,
     showJoints,
     showSkeletonGuide,
@@ -3435,6 +4295,10 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   const modelBounds = useMemo(() => computeModelBounds(blockMap), [blockMap]);
   const uniqueColorsCount = useMemo(() => countUniqueColors(blockMap), [blockMap]);
   const totalUnitVolume = useMemo(() => computeTotalUnitVolume(blockMap), [blockMap]);
+  const bindingDiagnostics = useMemo(
+    () => computeJointBindingDiagnostics(blockMap, components, groups),
+    [blockMap, components, groups],
+  );
 
   return {
     engineRef,
@@ -3456,12 +4320,17 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     poseRotations,
     showSkeletonGuide,
     toggleShowSkeletonGuide: () => setShowSkeletonGuide((prev) => !prev),
+    showGeometry,
+    toggleShowGeometry: () => setShowGeometry((prev) => !prev),
     showJoints,
     toggleShowJoints: () => setShowJoints((prev) => !prev),
     showGuides,
     toggleShowGuides: () => setShowGuides((prev) => !prev),
     showConnectionPoints,
     toggleShowConnectionPoints: () => setShowConnectionPoints((prev) => !prev),
+    showBindingLinks,
+    toggleShowBindingLinks: () => setShowBindingLinks((prev) => !prev),
+    bindingDiagnostics,
     gizmoMode,
     setGizmoMode,
     selectComponent,
@@ -3477,6 +4346,13 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     removeComponent,
     selectComponentBlocks,
     assignSelectedToComponent,
+    createAnatomicalSubGroup,
+    bindGroupToComponent,
+    setGroupSecondaryBinding,
+    bindSelectedBlocksToComponent,
+    setSelectedBlocksSecondaryBinding,
+    transferSelectedBlocksToGroup,
+    splitSelectedBlocksToSubGroup,
     insertStarterBlockInComponent,
     duplicateComponentGeometry,
     mirrorComponentGeometry,
@@ -3554,7 +4430,31 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     toggleSymmetryX: () => setSymmetryX((prev) => !prev),
     selectedIds: effectiveSelectedIds,
     setSelectedIds,
+    deselectBlockId,
+    clearBlockSelection,
     primarySelectedBlock,
+    blockGizmoMode,
+    setBlockGizmoMode: selectTransformGizmoTool,
+    transformSpace,
+    setTransformSpace,
+    pivotMode,
+    setPivotMode,
+    cursor3d,
+    setCursor3d,
+    snapCursor3dToSelection,
+    customPivot,
+    setCustomPivot,
+    snapCustomPivotToSelection,
+    snapSettings,
+    setSnapSettings,
+    marqueeMode,
+    setMarqueeMode,
+    gizmoDragPreview,
+    setGizmoDragPreview,
+    commitFreeBlockTransforms,
+    updateSelectedTransform,
+    resetSelectedTransform,
+    handleMarqueeSelect,
     hoverHit,
     setHoverHit,
     projectionMode,

@@ -21,8 +21,18 @@ import {
   SpatialOccupancyIndex,
 } from '../voxel/voxelMesher';
 import {
+  BLOCK_EULER_ORDER,
+  buildTransformedBlockGeometry,
+  getBlockScaleVector,
+  getBlockTransformOrIdentity,
+  getBlockWorldCenter,
+  hasBlockTransform,
+} from '../voxel/blockTransform';
+import {
+  getGroupsBoundToComponent,
   orderComponentsTopologically,
   partitionBlocksByGroup,
+  partitionBlocksByJointComponent,
 } from '../entity/componentSystem';
 import {
   computeHierarchyWorldTransforms,
@@ -67,7 +77,20 @@ export function optimizeBlockMapLossless(source: BlockMap): BlockMap {
   const buckets = new Map<string, string[]>();
 
   for (const blk of working.values()) {
-    const key = `${blk.color}|${blk.materialId}|${blk.groupId ?? ''}|${blk.layerId ?? ''}`;
+    if (hasBlockTransform(blk)) continue;
+    const jKey =
+      blk.jointComponentId === undefined
+        ? 'i'
+        : blk.jointComponentId === null
+          ? 'n'
+          : blk.jointComponentId;
+    const sjKey =
+      blk.secondaryJointComponentId === undefined
+        ? 'i'
+        : blk.secondaryJointComponentId === null
+          ? 'n'
+          : blk.secondaryJointComponentId;
+    const key = `${blk.color}|${blk.materialId}|${blk.groupId ?? ''}|${blk.layerId ?? ''}|${jKey}|${sjKey}|${blk.secondaryWeight ?? 0}`;
     let list = buckets.get(key);
     if (!list) {
       list = [];
@@ -186,6 +209,36 @@ function buildMeshesForBlockSet(
     triangles += acc.idx.length / 3;
   }
 
+  for (const blk of blocks.values()) {
+    if (!hasBlockTransform(blk)) continue;
+    if (blk.layerId && hiddenLayers?.has(blk.layerId)) continue;
+
+    const geo = buildTransformedBlockGeometry(blk);
+    const mat = threeMatMap.get(blk.materialId) ?? Array.from(threeMatMap.values())[0];
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = `${meshNamePrefix}_Free_${blk.id}`;
+
+    const center = getBlockWorldCenter(blk);
+    const t = getBlockTransformOrIdentity(blk);
+    const scl = getBlockScaleVector(blk);
+    mesh.position.set(
+      center.x - pivotOffset.x,
+      center.y - pivotOffset.y,
+      center.z - pivotOffset.z,
+    );
+    mesh.rotation.order = BLOCK_EULER_ORDER;
+    mesh.rotation.set(
+      THREE.MathUtils.degToRad(t.rotation.x),
+      THREE.MathUtils.degToRad(t.rotation.y),
+      THREE.MathUtils.degToRad(t.rotation.z),
+    );
+    mesh.scale.set(scl.x, scl.y, scl.z);
+
+    meshes.push(mesh);
+    geometries.push(geo);
+    triangles += 12;
+  }
+
   return { meshes, triangles, geometries };
 }
 
@@ -229,7 +282,14 @@ export function buildExportSceneGraph(
   const componentById = new Map(input.components.map((c) => [c.id, c]));
 
   if (input.components.length > 0 && options.includeJoints) {
-    const { byGroup, unassigned } = partitionBlocksByGroup(workingBlocks);
+    const { byComponentId, unassigned } = partitionBlocksByJointComponent(
+      workingBlocks,
+      input.components,
+      input.groups,
+    );
+    const hiddenGroupIds = new Set(
+      input.groups.filter((g) => !g.visible).map((g) => g.id),
+    );
     const ordered = orderComponentsTopologically(input.components);
     const transforms = computeHierarchyWorldTransforms(
       ordered,
@@ -261,10 +321,17 @@ export function buildExportSceneGraph(
       }
       node.scale.set(comp.localScale.x, comp.localScale.y, comp.localScale.z);
 
+      const boundSubGroups = getGroupsBoundToComponent(
+        input.groups,
+        input.components,
+        comp.id,
+      );
+
       if (options.embedExtensions) {
         node.userData.mythforgeJoint = {
           componentId: comp.id,
           groupId: comp.groupId,
+          boundGroupIds: boundSubGroups.map((g) => g.id),
           kind: comp.kind,
           side: comp.side ?? 'center',
           pivot: comp.pivot,
@@ -273,22 +340,29 @@ export function buildExportSceneGraph(
         };
       }
 
-      const compBlocks = byGroup.get(comp.groupId);
-      if (compBlocks && compBlocks.size > 0 && comp.visible) {
-        const built = buildMeshesForBlockSet(
-          compBlocks,
-          input.materials,
-          threeMatMap,
-          comp.pivot,
-          input.hiddenLayers,
-          `${sanitizeNodeName(comp.name)}_Mesh`,
-        );
-        for (const m of built.meshes) {
-          node.add(m);
-          meshCount++;
+      const rawCompBlocks = byComponentId.get(comp.id);
+      if (rawCompBlocks && rawCompBlocks.size > 0 && comp.visible) {
+        const visibleCompBlocks = new Map<string, VoxelBlock>();
+        for (const [bid, blk] of rawCompBlocks.entries()) {
+          if (blk.groupId && hiddenGroupIds.has(blk.groupId)) continue;
+          visibleCompBlocks.set(bid, blk);
         }
-        triangleCount += built.triangles;
-        createdGeometries.push(...built.geometries);
+        if (visibleCompBlocks.size > 0) {
+          const built = buildMeshesForBlockSet(
+            visibleCompBlocks,
+            input.materials,
+            threeMatMap,
+            comp.pivot,
+            input.hiddenLayers,
+            `${sanitizeNodeName(comp.name)}_Mesh`,
+          );
+          for (const m of built.meshes) {
+            node.add(m);
+            meshCount++;
+          }
+          triangleCount += built.triangles;
+          createdGeometries.push(...built.geometries);
+        }
       }
 
       const parentNode =
@@ -299,9 +373,15 @@ export function buildExportSceneGraph(
       componentNodeMap.set(comp.id, node);
     }
 
-    if (unassigned.size > 0) {
+    const visibleUnassigned = new Map<string, VoxelBlock>();
+    for (const [bid, blk] of unassigned.entries()) {
+      if (blk.groupId && hiddenGroupIds.has(blk.groupId)) continue;
+      visibleUnassigned.set(bid, blk);
+    }
+
+    if (visibleUnassigned.size > 0) {
       const built = buildMeshesForBlockSet(
-        unassigned,
+        visibleUnassigned,
         input.materials,
         threeMatMap,
         input.transform.pivot,

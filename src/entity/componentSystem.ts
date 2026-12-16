@@ -71,8 +71,19 @@ export function getComponentDisplayName(
 export function findComponentByGroupId(
   components: EntityComponent[],
   groupId: string | undefined | null,
+  groups?: MfsGroup[],
 ): EntityComponent | null {
   if (!groupId) return null;
+  if (groups) {
+    const grp = groups.find((g) => g.id === groupId);
+    if (grp) {
+      if (grp.jointComponentId === null) return null;
+      if (typeof grp.jointComponentId === 'string') {
+        const bound = components.find((c) => c.id === grp.jointComponentId);
+        if (bound) return bound;
+      }
+    }
+  }
   return components.find((c) => c.groupId === groupId) ?? null;
 }
 
@@ -99,6 +110,162 @@ export function filterBlockIdsForGroup(
 ): string[] {
   if (!groupId) return ids;
   return ids.filter((id) => blockMap.get(id)?.groupId === groupId);
+}
+
+export interface ResolvedBlockBinding {
+  primaryComponentId: string | null;
+  secondaryComponentId: string | null;
+  secondaryWeight: number;
+  source: 'block' | 'group' | 'unbound';
+}
+
+export function resolveBlockBinding(
+  block: Pick<
+    VoxelBlock,
+    'groupId' | 'jointComponentId' | 'secondaryJointComponentId' | 'secondaryWeight'
+  >,
+  components: EntityComponent[],
+  groups: MfsGroup[] = [],
+  componentByIdInput?: Map<string, EntityComponent>,
+  componentByGroupIdInput?: Map<string, EntityComponent>,
+  groupByIdInput?: Map<string, MfsGroup>,
+): ResolvedBlockBinding {
+  const componentById =
+    componentByIdInput ?? new Map(components.map((c) => [c.id, c]));
+  const componentByGroupId =
+    componentByGroupIdInput ?? new Map(components.map((c) => [c.groupId, c]));
+  const groupById = groupByIdInput ?? new Map(groups.map((g) => [g.id, g]));
+
+  const grp = block.groupId ? groupById.get(block.groupId) ?? null : null;
+
+  let primaryComponentId: string | null = null;
+  let source: ResolvedBlockBinding['source'] = 'unbound';
+
+  if (block.jointComponentId === null) {
+    primaryComponentId = null;
+    source = 'unbound';
+  } else if (typeof block.jointComponentId === 'string') {
+    if (componentById.has(block.jointComponentId)) {
+      primaryComponentId = block.jointComponentId;
+      source = 'block';
+    }
+  } else if (block.groupId) {
+    if (grp) {
+      if (grp.jointComponentId === null) {
+        primaryComponentId = null;
+        source = 'unbound';
+      } else if (
+        typeof grp.jointComponentId === 'string' &&
+        componentById.has(grp.jointComponentId)
+      ) {
+        primaryComponentId = grp.jointComponentId;
+        source = 'group';
+      } else {
+        const owner = componentByGroupId.get(block.groupId) ?? null;
+        if (owner) {
+          primaryComponentId = owner.id;
+          source = 'group';
+        }
+      }
+    } else {
+      const owner = componentByGroupId.get(block.groupId) ?? null;
+      if (owner) {
+        primaryComponentId = owner.id;
+        source = 'group';
+      }
+    }
+  }
+
+  const rawSecId =
+    block.secondaryJointComponentId !== undefined
+      ? block.secondaryJointComponentId
+      : grp?.secondaryJointComponentId ?? null;
+  const secondaryComponentId =
+    typeof rawSecId === 'string' &&
+    rawSecId !== primaryComponentId &&
+    componentById.has(rawSecId)
+      ? rawSecId
+      : null;
+
+  const rawWeight =
+    typeof block.secondaryWeight === 'number' && Number.isFinite(block.secondaryWeight)
+      ? block.secondaryWeight
+      : typeof grp?.secondaryWeight === 'number' && Number.isFinite(grp.secondaryWeight)
+        ? grp.secondaryWeight
+        : 0;
+  const secondaryWeight =
+    secondaryComponentId !== null ? Math.max(0, Math.min(1, rawWeight)) : 0;
+
+  return {
+    primaryComponentId,
+    secondaryComponentId,
+    secondaryWeight,
+    source,
+  };
+}
+
+export function resolveBlockJointComponentId(
+  block: Pick<
+    VoxelBlock,
+    'groupId' | 'jointComponentId' | 'secondaryJointComponentId' | 'secondaryWeight'
+  >,
+  components: EntityComponent[],
+  groups: MfsGroup[] = [],
+): string | null {
+  return resolveBlockBinding(block, components, groups).primaryComponentId;
+}
+
+export function getGroupsBoundToComponent(
+  groups: MfsGroup[],
+  components: EntityComponent[],
+  componentId: string,
+): MfsGroup[] {
+  const comp = components.find((c) => c.id === componentId) ?? null;
+  return groups.filter((g) => {
+    if (g.jointComponentId === null) return false;
+    if (typeof g.jointComponentId === 'string') {
+      return g.jointComponentId === componentId;
+    }
+    return comp ? g.id === comp.groupId : false;
+  });
+}
+
+export function isGroupBoundToComponent(
+  group: MfsGroup | undefined | null,
+  component: EntityComponent | undefined | null,
+): boolean {
+  if (!group || !component) return false;
+  if (group.jointComponentId === null) return false;
+  if (typeof group.jointComponentId === 'string') {
+    return group.jointComponentId === component.id;
+  }
+  return group.id === component.groupId;
+}
+
+export function filterBlockIdsForComponent(
+  blockMap: BlockMap,
+  ids: string[],
+  componentId: string | null | undefined,
+  components: EntityComponent[],
+  groups: MfsGroup[],
+): string[] {
+  if (!componentId) return ids;
+  const compById = new Map(components.map((c) => [c.id, c]));
+  const compByGrp = new Map(components.map((c) => [c.groupId, c]));
+  const grpById = new Map(groups.map((g) => [g.id, g]));
+  return ids.filter((id) => {
+    const blk = blockMap.get(id);
+    if (!blk) return false;
+    const resolved = resolveBlockBinding(
+      blk,
+      components,
+      groups,
+      compById,
+      compByGrp,
+      grpById,
+    );
+    return resolved.primaryComponentId === componentId;
+  });
 }
 
 export function createEntityComponent(params: {
@@ -177,9 +344,36 @@ export function syncGroupsWithComponents(
         visible: linked.visible,
         locked: linked.locked,
         role: linked.kind,
+        jointComponentId:
+          g.jointComponentId === null
+            ? null
+            : typeof g.jointComponentId === 'string' && componentById.has(g.jointComponentId)
+              ? g.jointComponentId
+              : linked.id,
       });
     } else {
-      nextGroups.push({ ...g });
+      const cleanJointId =
+        g.jointComponentId === null
+          ? null
+          : typeof g.jointComponentId === 'string' && componentById.has(g.jointComponentId)
+            ? g.jointComponentId
+            : null;
+      const cleanSecId =
+        typeof g.secondaryJointComponentId === 'string' &&
+        g.secondaryJointComponentId !== cleanJointId &&
+        componentById.has(g.secondaryJointComponentId)
+          ? g.secondaryJointComponentId
+          : null;
+      nextGroups.push({
+        ...g,
+        ...(g.jointComponentId !== undefined ? { jointComponentId: cleanJointId } : {}),
+        ...(g.secondaryJointComponentId !== undefined
+          ? {
+              secondaryJointComponentId: cleanSecId,
+              secondaryWeight: cleanSecId ? g.secondaryWeight ?? 0.5 : 0,
+            }
+          : {}),
+      });
     }
     seenGroupIds.add(g.id);
   }
@@ -194,6 +388,7 @@ export function syncGroupsWithComponents(
         visible: c.visible,
         locked: c.locked,
         role: c.kind,
+        jointComponentId: c.id,
       });
       seenGroupIds.add(c.groupId);
     }
@@ -406,6 +601,103 @@ export function partitionBlocksByGroup(blocks: BlockMap): {
   }
 
   return { byGroup, unassigned };
+}
+
+/**
+ * Partitions blocks by resolved anatomical jointComponentId (supporting primary group,
+ * multiple anatomical sub-groups per body part, and per-block binding overrides).
+ */
+export function partitionBlocksByJointComponent(
+  blocks: BlockMap,
+  components: EntityComponent[],
+  groups: MfsGroup[],
+): {
+  byComponentId: Map<string, Map<string, VoxelBlock>>;
+  unassigned: Map<string, VoxelBlock>;
+} {
+  const byComponentId = new Map<string, Map<string, VoxelBlock>>();
+  const unassigned = new Map<string, VoxelBlock>();
+
+  const compById = new Map(components.map((c) => [c.id, c]));
+  const compByGrp = new Map(components.map((c) => [c.groupId, c]));
+  const grpById = new Map(groups.map((g) => [g.id, g]));
+
+  for (const blk of blocks.values()) {
+    const resolved = resolveBlockBinding(
+      blk,
+      components,
+      groups,
+      compById,
+      compByGrp,
+      grpById,
+    );
+    if (resolved.primaryComponentId) {
+      let cMap = byComponentId.get(resolved.primaryComponentId);
+      if (!cMap) {
+        cMap = new Map();
+        byComponentId.set(resolved.primaryComponentId, cMap);
+      }
+      cMap.set(blk.id, blk);
+    } else {
+      unassigned.set(blk.id, blk);
+    }
+  }
+
+  return { byComponentId, unassigned };
+}
+
+export interface JointBindingDiagnostics {
+  totalBlocks: number;
+  boundBlocks: number;
+  unboundBlockIds: string[];
+  boundCountByComponent: Map<string, number>;
+  boundCountByGroup: Map<string, number>;
+}
+
+export function computeJointBindingDiagnostics(
+  blocks: BlockMap,
+  components: EntityComponent[],
+  groups: MfsGroup[],
+): JointBindingDiagnostics {
+  const compById = new Map(components.map((c) => [c.id, c]));
+  const compByGrp = new Map(components.map((c) => [c.groupId, c]));
+  const grpById = new Map(groups.map((g) => [g.id, g]));
+
+  const unboundBlockIds: string[] = [];
+  const boundCountByComponent = new Map<string, number>();
+  const boundCountByGroup = new Map<string, number>();
+  let boundBlocks = 0;
+
+  for (const blk of blocks.values()) {
+    if (blk.groupId) {
+      boundCountByGroup.set(blk.groupId, (boundCountByGroup.get(blk.groupId) ?? 0) + 1);
+    }
+    const resolved = resolveBlockBinding(
+      blk,
+      components,
+      groups,
+      compById,
+      compByGrp,
+      grpById,
+    );
+    if (resolved.primaryComponentId) {
+      boundBlocks++;
+      boundCountByComponent.set(
+        resolved.primaryComponentId,
+        (boundCountByComponent.get(resolved.primaryComponentId) ?? 0) + 1,
+      );
+    } else {
+      unboundBlockIds.push(blk.id);
+    }
+  }
+
+  return {
+    totalBlocks: blocks.size,
+    boundBlocks,
+    unboundBlockIds,
+    boundCountByComponent,
+    boundCountByGroup,
+  };
 }
 
 /**

@@ -1,5 +1,11 @@
 import React from 'react';
-import type { SpatialUnitConfig, ToolId, WorkspaceMode } from '../types/voxel';
+import type {
+  SpatialUnitConfig,
+  ToolId,
+  TransformSpace,
+  TransformToolMode,
+  WorkspaceMode,
+} from '../types/voxel';
 import type { ViewportHitInfo } from '../viewport/VoxelViewportEngine';
 import { formatCm, type BlockMap } from '../voxel/voxelStore';
 
@@ -8,6 +14,8 @@ interface StatusBarProps {
   totalUnitVolume: number;
   spatialUnit: SpatialUnitConfig;
   activeTool: ToolId;
+  blockGizmoMode?: TransformToolMode;
+  transformSpace?: TransformSpace;
   symmetryX: boolean;
   activeComponentName?: string | null;
   workspaceMode?: WorkspaceMode;
@@ -31,6 +39,12 @@ const TOOL_LABELS: Record<ToolId, string> = {
   mirror: 'Espelhar',
 };
 
+const GIZMO_LABELS: Record<TransformToolMode, string> = {
+  translate: 'Mover 3D (W)',
+  rotate: 'Girar 3D (E)',
+  scale: 'Escalar 3D (R)',
+};
+
 const WORKSPACE_LABELS: Record<WorkspaceMode, string> = {
   sculpt: 'Modelar',
   pivot: 'Pivôs',
@@ -43,6 +57,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   totalUnitVolume,
   spatialUnit,
   activeTool,
+  blockGizmoMode,
+  transformSpace,
   symmetryX,
   activeComponentName,
   workspaceMode,
@@ -74,7 +90,13 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
         <span data-testid="status-active-tool" className="whitespace-nowrap">
           Ferramenta:{' '}
-          <strong className="text-amber-300">{TOOL_LABELS[activeTool]}</strong>
+          <strong className="text-amber-300">
+            {activeTool === 'select' && blockGizmoMode
+              ? `${GIZMO_LABELS[blockGizmoMode]} · ${
+                  transformSpace === 'local' ? 'Local' : 'Global'
+                }`
+              : TOOL_LABELS[activeTool]}
+          </strong>
         </span>
 
         {activeComponentName && (

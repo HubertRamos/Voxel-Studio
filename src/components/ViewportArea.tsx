@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Anchor,
   Box,
   BoxSelect,
@@ -10,12 +11,18 @@ import {
   Eye,
   EyeOff,
   GitBranch,
+  Globe,
+  Grid,
+  Link2,
+  Lock,
   Maximize2,
   Move,
   Play,
   RotateCcw,
   RotateCw,
+  Scaling,
   Shapes,
+  Unlock,
 } from 'lucide-react';
 import type {
   BlockSize,
@@ -23,12 +30,19 @@ import type {
   CameraProjectionMode,
   MfsMaterial,
   ToolId,
+  TransformPivotMode,
+  TransformSnapSettings,
+  TransformSpace,
+  TransformToolMode,
   Vector3Tuple,
+  VoxelBlock,
   WorkspaceMode,
 } from '../types/voxel';
 import {
   VoxelViewportEngine,
+  type BlockGizmoPreview,
   type GizmoMode,
+  type MarqueeRect,
   type ViewportHitInfo,
 } from '../viewport/VoxelViewportEngine';
 import type { BlockMap, FaceSnapMode } from '../voxel/voxelStore';
@@ -58,15 +72,21 @@ interface ViewportAreaProps {
   workspaceMode: WorkspaceMode;
   gizmoMode: GizmoMode;
   showSkeletonGuide: boolean;
+  showGeometry: boolean;
   showJoints: boolean;
   showGuides: boolean;
   showConnectionPoints: boolean;
+  showBindingLinks: boolean;
+  unboundBlockCount?: number;
   onWorkspaceModeChange: (mode: WorkspaceMode) => void;
   onGizmoModeChange: (mode: GizmoMode) => void;
   onToggleShowSkeletonGuide: () => void;
+  onToggleShowGeometry: () => void;
   onToggleShowJoints: () => void;
   onToggleShowGuides: () => void;
   onToggleShowConnectionPoints: () => void;
+  onToggleShowBindingLinks: () => void;
+  onFocusUnboundBlocks?: () => void;
   onResetAllPoses: () => void;
   onToggleProjectionMode: () => void;
   onFovChange: (fov: number) => void;
@@ -90,6 +110,25 @@ interface ViewportAreaProps {
     position: Vector3Tuple,
     rotation?: Vector3Tuple,
   ) => void;
+  blockGizmoMode: TransformToolMode;
+  onBlockGizmoModeChange: (mode: TransformToolMode) => void;
+  transformSpace: TransformSpace;
+  onTransformSpaceChange: (space: TransformSpace) => void;
+  pivotMode: TransformPivotMode;
+  onPivotModeChange: (mode: TransformPivotMode) => void;
+  proportionLock: boolean;
+  onToggleProportionLock: () => void;
+  snapSettings: TransformSnapSettings;
+  onSnapSettingsChange: (next: TransformSnapSettings) => void;
+  marqueeMode: boolean;
+  onToggleMarqueeMode: () => void;
+  selectedCount: number;
+  gizmoDragPreview: BlockGizmoPreview | null;
+  onBlockGizmoPreview: (preview: BlockGizmoPreview | null) => void;
+  onCommitBlockTransforms: (updatedBlocks: VoxelBlock[]) => void;
+  onMarqueeSelect: (blockIds: string[], additive: boolean) => void;
+  onClearBlockSelection: () => void;
+  onSetCursor3d: (pos: Vector3Tuple) => void;
   tutorialHighlightId?: string | null;
   tutorialSecondaryIds?: string[];
   tutorialOverlay?: React.ReactNode;
@@ -120,15 +159,21 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   workspaceMode,
   gizmoMode,
   showSkeletonGuide,
+  showGeometry,
   showJoints,
   showGuides,
   showConnectionPoints,
+  showBindingLinks,
+  unboundBlockCount = 0,
   onWorkspaceModeChange,
   onGizmoModeChange,
   onToggleShowSkeletonGuide,
+  onToggleShowGeometry,
   onToggleShowJoints,
   onToggleShowGuides,
   onToggleShowConnectionPoints,
+  onToggleShowBindingLinks,
+  onFocusUnboundBlocks,
   onResetAllPoses,
   onToggleProjectionMode,
   onFovChange,
@@ -144,6 +189,25 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   onUpdateComponentOffset,
   onUpdateJointPose,
   onUpdateAnchorTransform,
+  blockGizmoMode,
+  onBlockGizmoModeChange,
+  transformSpace,
+  onTransformSpaceChange,
+  pivotMode,
+  onPivotModeChange,
+  proportionLock,
+  onToggleProportionLock,
+  snapSettings,
+  onSnapSettingsChange,
+  marqueeMode,
+  onToggleMarqueeMode,
+  selectedCount,
+  gizmoDragPreview,
+  onBlockGizmoPreview,
+  onCommitBlockTransforms,
+  onMarqueeSelect,
+  onClearBlockSelection,
+  onSetCursor3d,
   tutorialHighlightId = null,
   tutorialSecondaryIds,
   tutorialOverlay,
@@ -151,6 +215,8 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
   const [showAdvancedToolbar, setShowAdvancedToolbar] = useState(false);
+  const [showSnapMenu, setShowSnapMenu] = useState(false);
+  const [marqueeRect, setMarqueeRect] = useState<MarqueeRect | null>(null);
 
   const callbacksRef = useRef({
     onViewportAction,
@@ -162,6 +228,11 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
     onUpdateComponentOffset,
     onUpdateJointPose,
     onUpdateAnchorTransform,
+    onBlockGizmoPreview,
+    onCommitBlockTransforms,
+    onMarqueeSelect,
+    onClearBlockSelection,
+    onSetCursor3d,
   });
   callbacksRef.current = {
     onViewportAction,
@@ -173,6 +244,11 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
     onUpdateComponentOffset,
     onUpdateJointPose,
     onUpdateAnchorTransform,
+    onBlockGizmoPreview,
+    onCommitBlockTransforms,
+    onMarqueeSelect,
+    onClearBlockSelection,
+    onSetCursor3d,
   };
 
   const initialRef = useRef({
@@ -212,6 +288,16 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
         callbacksRef.current.onUpdateJointPose(id, pose),
       onUpdateAnchorTransform: (id, pos, rot) =>
         callbacksRef.current.onUpdateAnchorTransform(id, pos, rot),
+      onCommitBlockTransforms: (blocks) =>
+        callbacksRef.current.onCommitBlockTransforms(blocks),
+      onBlockGizmoPreview: (preview) =>
+        callbacksRef.current.onBlockGizmoPreview(preview),
+      onMarqueeChange: (rect) => setMarqueeRect(rect),
+      onMarqueeSelect: (ids, additive) =>
+        callbacksRef.current.onMarqueeSelect(ids, additive),
+      onClearBlockSelection: () =>
+        callbacksRef.current.onClearBlockSelection(),
+      onSetCursor3d: (pos) => callbacksRef.current.onSetCursor3d(pos),
     });
 
     engine.syncSceneData({
@@ -469,6 +555,67 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
             <span>{showSkeletonGuide ? 'Esqueleto-Guia' : 'Guia Oculto'}</span>
           </button>
 
+          <button
+            type="button"
+            data-testid="btn-toggle-geometry"
+            onClick={onToggleShowGeometry}
+            aria-pressed={showGeometry}
+            title="Exibir ou ocultar a geometria voxel de forma independente do esqueleto"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+              showGeometry
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                : 'bg-[#1e2430] text-slate-400 hover:text-slate-200 border-[#2e3647]'
+            }`}
+          >
+            <Box className="w-3 h-3" />
+            <span>{showGeometry ? 'Geometria' : 'Geometria Oculta'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-toggle-joints-bar"
+            onClick={onToggleShowJoints}
+            aria-pressed={showJoints}
+            title="Exibir ou ocultar articulações e pivôs"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+              showJoints
+                ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                : 'bg-[#1e2430] text-slate-400 hover:text-slate-200 border-[#2e3647]'
+            }`}
+          >
+            <GitBranch className="w-3 h-3" />
+            <span>Articulações</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-toggle-binding-links"
+            onClick={onToggleShowBindingLinks}
+            aria-pressed={showBindingLinks}
+            title="Visualizar linhas de vínculo entre grupos/blocos e articulações"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+              showBindingLinks
+                ? 'bg-teal-500/20 text-teal-300 border-teal-500/45'
+                : 'bg-[#1e2430] text-slate-400 hover:text-slate-200 border-[#2e3647]'
+            }`}
+          >
+            <Link2 className="w-3 h-3" />
+            <span>Vínculos</span>
+          </button>
+
+          {workspaceMode === 'rig_test' && unboundBlockCount > 0 && (
+            <button
+              type="button"
+              data-testid="btn-rig-unbound-warning"
+              onClick={onFocusUnboundBlocks}
+              title="Existem blocos sem vínculo a nenhuma articulação (permanecerão estáticos na pose)"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/40"
+            >
+              <AlertTriangle className="w-3 h-3" />
+              <span>{unboundBlockCount} sem vínculo</span>
+            </button>
+          )}
+
           <div className="w-px h-4 bg-[#2a3140]" aria-hidden="true" />
 
           <button
@@ -593,8 +740,313 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
         </div>
       )}
 
+      {/* Compact 3D Free Manipulation Toolbar (bottom-right, solid surface, zero backdrop-blur) */}
+      {workspaceMode === 'sculpt' && (
+        <div
+          data-testid="transform-gizmo-bar"
+          className="absolute bottom-3 right-3 z-10 flex flex-wrap items-center justify-end gap-1.5 max-w-[calc(100%-1.5rem)] bg-[#161a22]/95 border border-[#2a3140] rounded px-2 py-1.5 select-none"
+        >
+          <div className="flex items-center gap-1">
+            {(
+              [
+                { id: 'translate', label: 'Mover', key: 'W', icon: Move },
+                { id: 'rotate', label: 'Girar', key: 'E', icon: RotateCw },
+                { id: 'scale', label: 'Escalar', key: 'R', icon: Scaling },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = activeTool === 'select' && blockGizmoMode === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`gizmo-tool-${item.id}`}
+                  aria-pressed={active}
+                  title={`${item.label} 3D (${item.key})`}
+                  onClick={() => onBlockGizmoModeChange(item.id)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                      : 'bg-[#1e2430] text-slate-200 hover:bg-[#2a3142] border-[#2e3647]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{item.label}</span>
+                  <kbd className="font-mono-tabular text-[10px] opacity-75">
+                    {item.key}
+                  </kbd>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="w-px h-4 bg-[#2a3140]" aria-hidden="true" />
+
+          <button
+            type="button"
+            data-testid="toggle-transform-space"
+            onClick={() =>
+              onTransformSpaceChange(
+                transformSpace === 'world' ? 'local' : 'world',
+              )
+            }
+            title="Alternar orientação Global / Local (L)"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+              transformSpace === 'local'
+                ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                : 'bg-[#1e2430] text-slate-200 hover:bg-[#2a3142] border-[#2e3647]'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>{transformSpace === 'local' ? 'Local' : 'Global'}</span>
+          </button>
+
+          <select
+            aria-label="Pivô de transformação"
+            data-testid="select-pivot-mode"
+            value={pivotMode}
+            onChange={(e) =>
+              onPivotModeChange(e.target.value as TransformPivotMode)
+            }
+            title="Centro usado para rotação e escala"
+            className="bg-[#1e2430] border border-[#2e3647] rounded px-2 py-1 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+          >
+            <option value="block_center">Centro do Bloco</option>
+            <option value="selection_center">Centro da Seleção</option>
+            <option value="cursor_3d">Cursor 3D</option>
+            <option value="custom_pivot">Pivô Custom</option>
+          </select>
+
+          <button
+            type="button"
+            data-testid="btn-gizmo-proportion-lock"
+            onClick={onToggleProportionLock}
+            aria-pressed={proportionLock}
+            title="Manter proporções ao escalar"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+              proportionLock
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+            }`}
+          >
+            {proportionLock ? (
+              <Lock className="w-3 h-3" />
+            ) : (
+              <Unlock className="w-3 h-3" />
+            )}
+            <span>Prop.</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-marquee-mode"
+            onClick={() => {
+              if (activeTool !== 'select' && onSelectTool) onSelectTool('select');
+              onToggleMarqueeMode();
+            }}
+            aria-pressed={marqueeMode}
+            title="Seleção por área retangular (ou Shift + Arrastar)"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+              marqueeMode
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+            }`}
+          >
+            <BoxSelect className="w-3.5 h-3.5" />
+            <span>Caixa</span>
+          </button>
+
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="btn-snap-popover"
+              onClick={() => setShowSnapMenu((v) => !v)}
+              aria-expanded={showSnapMenu}
+              title="Configurar encaixe independente de Posição, Rotação e Escala"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+                snapSettings.positionEnabled ||
+                snapSettings.rotationEnabled ||
+                snapSettings.scaleEnabled
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
+                  : 'bg-[#1e2430] text-slate-300 hover:bg-[#2a3142] border-[#2e3647]'
+              }`}
+            >
+              <Grid className="w-3.5 h-3.5" />
+              <span>Encaixe</span>
+            </button>
+
+            {showSnapMenu && (
+              <div
+                data-testid="snap-popover-panel"
+                className="absolute right-0 bottom-full mb-1.5 w-60 bg-[#161a22] border border-[#2d3546] rounded p-2.5 shadow-xl flex flex-col gap-2 z-20"
+              >
+                <div className="text-[11px] font-semibold text-slate-200 border-b border-[#252b38] pb-1">
+                  Encaixes Independentes
+                </div>
+
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-200">
+                  <span className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="snap-pos-toggle"
+                      checked={snapSettings.positionEnabled}
+                      onChange={(e) =>
+                        onSnapSettingsChange({
+                          ...snapSettings,
+                          positionEnabled: e.target.checked,
+                        })
+                      }
+                      className="accent-amber-500"
+                    />
+                    <span>Posição (u)</span>
+                  </span>
+                  <input
+                    type="number"
+                    min={0.05}
+                    max={8}
+                    step={0.05}
+                    value={snapSettings.positionStep}
+                    onChange={(e) =>
+                      onSnapSettingsChange({
+                        ...snapSettings,
+                        positionStep: Math.max(0.05, Number(e.target.value) || 0.5),
+                      })
+                    }
+                    className="w-16 bg-[#11141a] border border-[#2a3242] rounded px-1.5 py-0.5 text-xs font-mono-tabular text-right text-slate-100"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-200">
+                  <span className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="snap-rot-toggle"
+                      checked={snapSettings.rotationEnabled}
+                      onChange={(e) =>
+                        onSnapSettingsChange({
+                          ...snapSettings,
+                          rotationEnabled: e.target.checked,
+                        })
+                      }
+                      className="accent-amber-500"
+                    />
+                    <span>Rotação (°)</span>
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    step={1}
+                    value={snapSettings.rotationStepDeg}
+                    onChange={(e) =>
+                      onSnapSettingsChange({
+                        ...snapSettings,
+                        rotationStepDeg: Math.max(1, Number(e.target.value) || 15),
+                      })
+                    }
+                    className="w-16 bg-[#11141a] border border-[#2a3242] rounded px-1.5 py-0.5 text-xs font-mono-tabular text-right text-slate-100"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-200">
+                  <span className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="snap-scale-toggle"
+                      checked={snapSettings.scaleEnabled}
+                      onChange={(e) =>
+                        onSnapSettingsChange({
+                          ...snapSettings,
+                          scaleEnabled: e.target.checked,
+                        })
+                      }
+                      className="accent-amber-500"
+                    />
+                    <span>Escala (×)</span>
+                  </span>
+                  <input
+                    type="number"
+                    min={0.05}
+                    max={4}
+                    step={0.05}
+                    value={snapSettings.scaleStep}
+                    onChange={(e) =>
+                      onSnapSettingsChange({
+                        ...snapSettings,
+                        scaleStep: Math.max(0.05, Number(e.target.value) || 0.25),
+                      })
+                    }
+                    className="w-16 bg-[#11141a] border border-[#2a3242] rounded px-1.5 py-0.5 text-xs font-mono-tabular text-right text-slate-100"
+                  />
+                </label>
+
+                <p className="text-[10px] text-slate-400 leading-snug pt-1 border-t border-[#252b38]">
+                  Desative para transformação contínua livre. Use{' '}
+                  <strong className="text-slate-200">Alt+Botão Direito</strong>{' '}
+                  para posicionar o Cursor 3D.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Marquee Area Selection Rectangle */}
+      {marqueeRect && (
+        <div
+          data-testid="marquee-selection-box"
+          className="pointer-events-none absolute z-10 border border-amber-400 bg-amber-400/15"
+          style={{
+            left: marqueeRect.x,
+            top: marqueeRect.y,
+            width: marqueeRect.width,
+            height: marqueeRect.height,
+          }}
+        />
+      )}
+
+      {/* Live Numeric Readout HUD during Gizmo Drag */}
+      {gizmoDragPreview && (
+        <div
+          data-testid="gizmo-live-hud"
+          className="pointer-events-none absolute bottom-16 left-1/2 -translate-x-1/2 z-10 flex flex-wrap items-center gap-3 bg-[#161a22]/95 border border-amber-500/50 rounded px-3 py-1.5 text-xs font-mono-tabular text-slate-100 select-none"
+        >
+          <span className="text-amber-300 font-semibold">
+            {gizmoDragPreview.mode === 'translate'
+              ? 'Mover'
+              : gizmoDragPreview.mode === 'rotate'
+                ? 'Girar'
+                : 'Escalar'}{' '}
+            ({gizmoDragPreview.space === 'local' ? 'Local' : 'Global'})
+          </span>
+          {gizmoDragPreview.mode === 'rotate' && (
+            <span className="text-amber-200 font-semibold">
+              Δ {gizmoDragPreview.deltaAngleDeg.toFixed(1)}°
+            </span>
+          )}
+          <span className="text-slate-300">
+            Pos ({gizmoDragPreview.position.x.toFixed(2)},{' '}
+            {gizmoDragPreview.position.y.toFixed(2)},{' '}
+            {gizmoDragPreview.position.z.toFixed(2)})
+          </span>
+          <span className="text-slate-300">
+            Rot ({gizmoDragPreview.rotation.x.toFixed(1)}°,{' '}
+            {gizmoDragPreview.rotation.y.toFixed(1)}°,{' '}
+            {gizmoDragPreview.rotation.z.toFixed(1)}°)
+          </span>
+          <span className="text-slate-300">
+            Esc ({gizmoDragPreview.scale.x.toFixed(2)},{' '}
+            {gizmoDragPreview.scale.y.toFixed(2)},{' '}
+            {gizmoDragPreview.scale.z.toFixed(2)})
+          </span>
+          <span className="text-slate-400 font-sans text-[11px]">
+            ESC cancelar
+          </span>
+        </div>
+      )}
+
       {/* Axes & Navigation Legend (bottom-left) */}
-      <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex items-center gap-3 bg-[#161a22]/90 border border-[#252c3a] rounded px-2.5 py-1 text-xs text-slate-400 select-none">
+      <div className="pointer-events-none absolute bottom-14 2xl:bottom-3 left-3 z-10 flex items-center gap-3 bg-[#161a22]/90 border border-[#252c3a] rounded px-2.5 py-1 text-xs text-slate-400 select-none">
         <span className="font-mono-tabular flex items-center gap-2">
           <span className="text-red-400 font-semibold">+X</span>
           <span className="text-emerald-400 font-semibold">+Y</span>
@@ -602,8 +1054,9 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
         </span>
         <span aria-hidden="true">·</span>
         <span>
-          Arrastar: Girar · Botão Direito: Mover · Roda: Zoom · Shift+Clique:
-          Multi/Inverso
+          Arrastar: Girar · Botão Direito: Mover · Roda: Zoom · Shift+Clique/Arrastar:
+          Multi
+          {selectedCount > 0 ? ` (${selectedCount} sel.)` : ''}
         </span>
       </div>
 

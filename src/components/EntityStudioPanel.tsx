@@ -11,7 +11,9 @@ import {
   Eye,
   EyeOff,
   Focus,
+  FolderPlus,
   GitBranch,
+  Link2,
   Lock,
   Play,
   Plus,
@@ -19,6 +21,7 @@ import {
   Sliders,
   SplitSquareHorizontal,
   Trash2,
+  Unlink2,
   Unlock,
 } from 'lucide-react';
 import type {
@@ -29,18 +32,27 @@ import type {
   JointAxesConfig,
   JointRotationLimits,
   MfsAnchorPoint,
+  MfsGroup,
   Vector3Tuple,
   WorkspaceMode,
 } from '../types/voxel';
 import type { BlockMap } from '../voxel/voxelStore';
 import type { PoseMap } from '../entity/kinematics';
-import { getComponentDisplayName } from '../entity/componentSystem';
+import {
+  getComponentDisplayName,
+  getGroupsBoundToComponent,
+  resolveBlockBinding,
+  type JointBindingDiagnostics,
+} from '../entity/componentSystem';
 
 interface EntityStudioPanelProps {
   entityType: EntityTemplateId | null;
   workspaceMode: WorkspaceMode;
   onWorkspaceModeChange: (mode: WorkspaceMode) => void;
   components: EntityComponent[];
+  groups: MfsGroup[];
+  activeGroupId: string | null;
+  bindingDiagnostics: JointBindingDiagnostics;
   selectedComponentId: string | null;
   isolatedComponentId: string | null;
   blockMap: BlockMap;
@@ -65,6 +77,23 @@ interface EntityStudioPanelProps {
   onRemoveComponent: (id: string) => void;
   onSelectComponentBlocks: (id: string) => void;
   onAssignSelectedToComponent: (id: string) => void;
+  onSetActiveGroupId: (id: string | null) => void;
+  onToggleGroupVisible: (id: string) => void;
+  onCreateAnatomicalSubGroup: (componentId: string, name?: string) => void;
+  onBindGroupToComponent: (groupId: string, componentId: string | null) => void;
+  onSetGroupSecondaryBinding: (
+    groupId: string,
+    secondaryComponentId: string | null,
+    secondaryWeight?: number,
+  ) => void;
+  onBindSelectedBlocksToComponent: (componentId: string | null | 'inherit') => void;
+  onSetSelectedBlocksSecondaryBinding: (
+    secondaryComponentId: string | null,
+    secondaryWeight?: number,
+  ) => void;
+  onTransferSelectedBlocksToGroup: (groupId: string) => void;
+  onSplitSelectedBlocksToSubGroup: (componentId: string | null, name?: string) => void;
+  onSelectUnboundBlocks: () => void;
   onInsertStarterBlock: (id: string) => void;
   onDuplicateComponentGeometry: (id: string) => void;
   onMirrorComponentGeometry: (id: string) => void;
@@ -177,6 +206,9 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
   workspaceMode,
   onWorkspaceModeChange,
   components,
+  groups,
+  activeGroupId,
+  bindingDiagnostics,
   selectedComponentId,
   isolatedComponentId,
   blockMap,
@@ -197,6 +229,15 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
   onRemoveComponent,
   onSelectComponentBlocks,
   onAssignSelectedToComponent,
+  onSetActiveGroupId,
+  onToggleGroupVisible,
+  onCreateAnatomicalSubGroup,
+  onBindGroupToComponent,
+  onBindSelectedBlocksToComponent,
+  onSetSelectedBlocksSecondaryBinding,
+  onTransferSelectedBlocksToGroup,
+  onSplitSelectedBlocksToSubGroup,
+  onSelectUnboundBlocks,
   onInsertStarterBlock,
   onDuplicateComponentGeometry,
   onMirrorComponentGeometry,
@@ -224,20 +265,11 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
   });
   const [showAdvancedRig, setShowAdvancedRig] = useState(false);
   const [newCompName, setNewCompName] = useState('');
+  const [newSubGroupName, setNewSubGroupName] = useState('');
   const [editingCompId, setEditingCompId] = useState<string | null>(null);
   const [editingCompName, setEditingCompName] = useState('');
   const [newAnchorLabel, setNewAnchorLabel] = useState('');
   const [newAnchorKind, setNewAnchorKind] = useState<AnchorKind>('socket');
-
-  const blockCountsByGroup = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const b of blockMap.values()) {
-      if (b.groupId) {
-        counts.set(b.groupId, (counts.get(b.groupId) ?? 0) + 1);
-      }
-    }
-    return counts;
-  }, [blockMap]);
 
   const byId = useMemo(
     () => new Map(components.map((c) => [c.id, c])),
@@ -300,8 +332,26 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
     : { x: 0, y: 0, z: 0 };
 
   const selectedBlockCount = selectedComp
-    ? blockCountsByGroup.get(selectedComp.groupId) ?? 0
+    ? bindingDiagnostics.boundCountByComponent.get(selectedComp.id) ?? 0
     : 0;
+
+  const activePartSubGroups = useMemo(
+    () =>
+      selectedComp
+        ? getGroupsBoundToComponent(groups, components, selectedComp.id)
+        : [],
+    [components, groups, selectedComp],
+  );
+
+  const primarySelectedBlk =
+    selectedBlockIds.length > 0 ? blockMap.get(selectedBlockIds[0]) ?? null : null;
+  const primarySelectedBinding = useMemo(
+    () =>
+      primarySelectedBlk
+        ? resolveBlockBinding(primarySelectedBlk, components, groups)
+        : null,
+    [components, groups, primarySelectedBlk],
+  );
 
   const renderPartRow = (
     comp: EntityComponent,
@@ -310,7 +360,7 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
   ) => {
     const isSelected = comp.id === selectedComponentId;
     const isIsolated = comp.id === isolatedComponentId;
-    const blkCount = blockCountsByGroup.get(comp.groupId) ?? 0;
+    const blkCount = bindingDiagnostics.boundCountByComponent.get(comp.id) ?? 0;
 
     return (
       <div
@@ -544,6 +594,22 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
                 renderPartRow(comp, getComponentDisplayName(comp), false),
               )
             )}
+
+            {bindingDiagnostics.unboundBlockIds.length > 0 && (
+              <div className="mt-1 pt-1 border-t border-[#1e2432] flex items-center justify-between gap-1 px-1.5 py-1 rounded bg-rose-500/10 border border-rose-500/25 text-[11px]">
+                <span className="text-rose-300 truncate">
+                  {bindingDiagnostics.unboundBlockIds.length} bloco(s) sem vínculo
+                </span>
+                <button
+                  type="button"
+                  data-testid="btn-select-unbound-blocks"
+                  onClick={onSelectUnboundBlocks}
+                  className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 text-[10px] font-medium shrink-0"
+                >
+                  Selecionar
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -639,6 +705,235 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
               Limpar Geometria da Parte
             </button>
           </div>
+
+          {/* Anatomical Sub-Groups under Active Part */}
+          <div className="flex flex-col gap-1.5 pt-2 border-t border-[#1e2431]">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-slate-300 flex items-center gap-1">
+                <Link2 className="w-3 h-3 text-teal-400" />
+                <span>Subgrupos Anatômicos ({activePartSubGroups.length})</span>
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
+              {activePartSubGroups.map((grp) => {
+                const isActiveGrp = activeGroupId === grp.id;
+                const isPrimary = grp.id === selectedComp.groupId;
+                const grpCount = bindingDiagnostics.boundCountByGroup.get(grp.id) ?? 0;
+                return (
+                  <div
+                    key={grp.id}
+                    data-testid={`anatomical-subgroup-${grp.id}`}
+                    className={`flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] border ${
+                      isActiveGrp
+                        ? 'bg-teal-500/15 border-teal-500/45 text-teal-200'
+                        : 'bg-[#161a23] border-[#252c3b] text-slate-300'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSetActiveGroupId(grp.id)}
+                      title="Ativar subgrupo para novos blocos"
+                      className="flex-1 min-w-0 text-left truncate font-medium"
+                    >
+                      {grp.name}
+                    </button>
+                    <span className="font-mono-tabular text-[10px] text-slate-400 shrink-0">
+                      {grpCount}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onToggleGroupVisible(grp.id)}
+                      aria-label={grp.visible ? `Ocultar ${grp.name}` : `Mostrar ${grp.name}`}
+                      className="p-0.5 text-slate-400 hover:text-slate-100"
+                    >
+                      {grp.visible ? (
+                        <Eye className="w-3 h-3" />
+                      ) : (
+                        <EyeOff className="w-3 h-3 text-slate-600" />
+                      )}
+                    </button>
+                    {!isPrimary && (
+                      <button
+                        type="button"
+                        onClick={() => onBindGroupToComponent(grp.id, null)}
+                        title="Desvincular subgrupo desta articulação"
+                        className="p-0.5 text-slate-400 hover:text-rose-300"
+                      >
+                        <Unlink2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={newSubGroupName}
+                onChange={(e) => setNewSubGroupName(e.target.value)}
+                placeholder="Ex: Ombro, Armadura, Mão..."
+                data-testid="new-anatomical-subgroup-input"
+                className="flex-1 min-w-0 bg-[#11141a] border border-[#2a3140] rounded px-2 py-1 text-[11px] text-slate-100 focus:border-teal-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                data-testid="btn-add-anatomical-subgroup"
+                onClick={() => {
+                  onCreateAnatomicalSubGroup(
+                    selectedComp.id,
+                    newSubGroupName || undefined,
+                  );
+                  setNewSubGroupName('');
+                }}
+                title="Criar subgrupo anatômico vinculado a esta parte"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-500/40 whitespace-nowrap"
+              >
+                <FolderPlus className="w-3 h-3" />
+                <span>Subgrupo</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Flexible Block Binding Controls for Current Selection */}
+          {selectedBlockIds.length > 0 && primarySelectedBinding && (
+            <div
+              data-testid="selection-binding-controls"
+              className="flex flex-col gap-1.5 pt-2 border-t border-[#1e2431] bg-[#141821] rounded p-2 border border-[#232a38]"
+            >
+              <div className="flex items-center justify-between gap-1 text-[11px]">
+                <span className="font-semibold text-slate-200">
+                  Vínculo da Seleção ({selectedBlockIds.length})
+                </span>
+                <span className="text-[10px] text-teal-300 truncate max-w-[140px]">
+                  {primarySelectedBinding.primaryComponentId
+                    ? (() => {
+                        const c = byId.get(primarySelectedBinding.primaryComponentId);
+                        return c ? getComponentDisplayName(c) : primarySelectedBinding.primaryComponentId;
+                      })()
+                    : 'Sem vínculo (estático)'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  data-testid="btn-bind-selection-to-active"
+                  onClick={() => onBindSelectedBlocksToComponent(selectedComp.id)}
+                  className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded text-[10px] font-medium bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-500/40 truncate"
+                >
+                  <Link2 className="w-3 h-3 shrink-0" />
+                  <span className="truncate">Vincular à Junta</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-unbind-selection"
+                  onClick={() => onBindSelectedBlocksToComponent(null)}
+                  className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded text-[10px] font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35"
+                >
+                  <Unlink2 className="w-3 h-3 shrink-0" />
+                  <span>Desvincular</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-inherit-group-binding"
+                  onClick={() => onBindSelectedBlocksToComponent('inherit')}
+                  className="px-1.5 py-1 rounded text-[10px] bg-[#1b202b] hover:bg-[#262d3d] border border-[#2b3344] text-slate-300"
+                >
+                  Herdar do Grupo
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-split-selection-subgroup"
+                  onClick={() => {
+                    onSplitSelectedBlocksToSubGroup(
+                      selectedComp.id,
+                      newSubGroupName || undefined,
+                    );
+                    setNewSubGroupName('');
+                  }}
+                  className="px-1.5 py-1 rounded text-[10px] bg-[#1b202b] hover:bg-[#262d3d] border border-[#2b3344] text-slate-200"
+                >
+                  Separar p/ Subgrupo
+                </button>
+              </div>
+
+              {groups.length > 0 && (
+                <div className="flex items-center gap-1">
+                  <select
+                    aria-label="Transferir seleção para grupo"
+                    data-testid="select-transfer-group"
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        onTransferSelectedBlocksToGroup(e.target.value);
+                      }
+                    }}
+                    className="w-full bg-[#11141a] border border-[#2a3140] rounded px-1.5 py-1 text-[10px] text-slate-200"
+                  >
+                    <option value="">Transferir seleção para grupo...</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-1 pt-1 border-t border-[#1e2431]">
+                <div className="flex items-center justify-between text-[10px] text-slate-400">
+                  <span>Junta Secundária (peso)</span>
+                  {primarySelectedBinding.secondaryComponentId && (
+                    <span className="font-mono-tabular text-pink-300">
+                      {Math.round(primarySelectedBinding.secondaryWeight * 100)}%
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1">
+                  <select
+                    aria-label="Junta secundária opcional"
+                    data-testid="select-secondary-joint"
+                    value={primarySelectedBinding.secondaryComponentId ?? ''}
+                    onChange={(e) =>
+                      onSetSelectedBlocksSecondaryBinding(
+                        e.target.value || null,
+                        primarySelectedBinding.secondaryWeight || 0.35,
+                      )
+                    }
+                    className="flex-1 min-w-0 bg-[#11141a] border border-[#2a3140] rounded px-1.5 py-1 text-[10px] text-slate-200"
+                  >
+                    <option value="">Nenhuma (vínculo único)</option>
+                    {components
+                      .filter((c) => c.id !== primarySelectedBinding.primaryComponentId)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {getComponentDisplayName(c)}
+                        </option>
+                      ))}
+                  </select>
+                  {primarySelectedBinding.secondaryComponentId && (
+                    <input
+                      type="range"
+                      min={0.05}
+                      max={0.95}
+                      step={0.05}
+                      value={primarySelectedBinding.secondaryWeight}
+                      aria-label="Peso da junta secundária"
+                      onChange={(e) =>
+                        onSetSelectedBlocksSecondaryBinding(
+                          primarySelectedBinding.secondaryComponentId,
+                          Number(e.target.value),
+                        )
+                      }
+                      className="w-16 accent-pink-400 cursor-pointer"
+                    />
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -715,6 +1010,86 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
               </div>
             );
           })}
+
+          {/* Quick Pivot Adjustment directly in Articulation Test */}
+          <div className="flex flex-col gap-1 pt-1.5 border-t border-[#1e2431]">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] text-slate-400">
+                Pivô da Articulação (u)
+              </span>
+              <button
+                type="button"
+                data-testid="btn-quick-autocenter-pivot"
+                onClick={() => onAutoCenterPivot(selectedComp.id)}
+                className="inline-flex items-center gap-1 text-[10px] text-sky-300 hover:underline"
+              >
+                <Crosshair className="w-2.5 h-2.5" />
+                <span>Centralizar</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(['x', 'y', 'z'] as const).map((axis) => (
+                <label
+                  key={axis}
+                  className="flex items-center gap-1 bg-[#181c26] border border-[#262d3d] rounded px-1.5 py-0.5"
+                >
+                  <span className="text-[10px] font-bold uppercase text-slate-400">
+                    {axis}
+                  </span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    value={selectedComp.pivot[axis]}
+                    aria-label={`Pivô rápido ${axis.toUpperCase()}`}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        onUpdatePivot(selectedComp.id, {
+                          ...selectedComp.pivot,
+                          [axis]: val,
+                        });
+                      }
+                    }}
+                    className="w-full min-w-0 bg-transparent text-[11px] font-mono-tabular text-slate-100 text-right focus:outline-none"
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {isHumanoidLayout && (
+            <div className="flex flex-wrap gap-1 pt-1">
+              {(
+                [
+                  { id: 'hum_right_forearm', label: 'Cotovelo D' },
+                  { id: 'hum_left_forearm', label: 'Cotovelo E' },
+                  { id: 'hum_right_lower_leg', label: 'Joelho D' },
+                  { id: 'hum_left_lower_leg', label: 'Joelho E' },
+                  { id: 'hum_head', label: 'Cabeça' },
+                ] as const
+              )
+                .filter((q) => byId.has(q.id))
+                .map((q) => (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onClick={() => {
+                      if (workspaceMode !== 'rig_test') {
+                        onWorkspaceModeChange('rig_test');
+                      }
+                      onSelectComponent(q.id);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                      selectedComp.id === q.id
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
+                        : 'bg-[#171b24] text-slate-300 hover:bg-[#1f2533] border-[#262d3d]'
+                    }`}
+                  >
+                    {q.label}
+                  </button>
+                ))}
+            </div>
+          )}
         </section>
       )}
 

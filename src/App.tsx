@@ -12,8 +12,8 @@ import { LearningCenterModal } from './components/LearningCenterModal';
 import { TutorialGuidePanel } from './components/TutorialGuidePanel';
 import { TutorialSpotlightLayer } from './components/TutorialSpotlightLayer';
 import {
-  findComponentByGroupId,
   getComponentDisplayName,
+  resolveBlockJointComponentId,
 } from './entity/componentSystem';
 import { resolveSelectablePartId } from './viewport/humanoidSkeletonBuilder';
 import { useTutorial } from './tutorial/useTutorial';
@@ -32,10 +32,12 @@ export default function App() {
         editor.workspaceMode,
       )
     : editor.hoverHit?.blockId
-      ? findComponentByGroupId(
-          editor.components,
-          editor.blockMap.get(editor.hoverHit.blockId)?.groupId,
-        )?.id ?? null
+      ? (() => {
+          const blk = editor.blockMap.get(editor.hoverHit.blockId);
+          return blk
+            ? resolveBlockJointComponentId(blk, editor.components, editor.groups)
+            : null;
+        })()
       : null;
 
   const hoveredComp = hoveredRawCompId
@@ -143,15 +145,26 @@ export default function App() {
           workspaceMode={editor.workspaceMode}
           gizmoMode={editor.gizmoMode}
           showSkeletonGuide={editor.showSkeletonGuide}
+          showGeometry={editor.showGeometry}
           showJoints={editor.showJoints}
           showGuides={editor.showGuides}
           showConnectionPoints={editor.showConnectionPoints}
+          showBindingLinks={editor.showBindingLinks}
+          unboundBlockCount={editor.bindingDiagnostics.unboundBlockIds.length}
           onWorkspaceModeChange={editor.setWorkspaceMode}
           onGizmoModeChange={editor.setGizmoMode}
           onToggleShowSkeletonGuide={editor.toggleShowSkeletonGuide}
+          onToggleShowGeometry={editor.toggleShowGeometry}
           onToggleShowJoints={editor.toggleShowJoints}
           onToggleShowGuides={editor.toggleShowGuides}
           onToggleShowConnectionPoints={editor.toggleShowConnectionPoints}
+          onToggleShowBindingLinks={editor.toggleShowBindingLinks}
+          onFocusUnboundBlocks={() => {
+            if (!editor.showBindingLinks) editor.toggleShowBindingLinks();
+            if (editor.bindingDiagnostics.unboundBlockIds.length > 0) {
+              editor.setSelectedIds(editor.bindingDiagnostics.unboundBlockIds);
+            }
+          }}
           onResetAllPoses={editor.resetAllJointPoses}
           onToggleProjectionMode={editor.toggleProjectionMode}
           onFovChange={editor.setFov}
@@ -167,6 +180,25 @@ export default function App() {
           onUpdateComponentOffset={editor.updateComponentOffset}
           onUpdateJointPose={editor.setJointPoseTuple}
           onUpdateAnchorTransform={editor.updateAnchorTransformFromViewport}
+          blockGizmoMode={editor.blockGizmoMode}
+          onBlockGizmoModeChange={editor.setBlockGizmoMode}
+          transformSpace={editor.transformSpace}
+          onTransformSpaceChange={editor.setTransformSpace}
+          pivotMode={editor.pivotMode}
+          onPivotModeChange={editor.setPivotMode}
+          proportionLock={editor.proportionLock}
+          onToggleProportionLock={editor.toggleProportionLock}
+          snapSettings={editor.snapSettings}
+          onSnapSettingsChange={editor.setSnapSettings}
+          marqueeMode={editor.marqueeMode}
+          onToggleMarqueeMode={() => editor.setMarqueeMode((v) => !v)}
+          selectedCount={editor.selectedIds.length}
+          gizmoDragPreview={editor.gizmoDragPreview}
+          onBlockGizmoPreview={editor.setGizmoDragPreview}
+          onCommitBlockTransforms={editor.commitFreeBlockTransforms}
+          onMarqueeSelect={editor.handleMarqueeSelect}
+          onClearBlockSelection={editor.clearBlockSelection}
+          onSetCursor3d={editor.setCursor3d}
           tutorialHighlightId={
             showFloatingGuide ? activeEval?.skeletonHighlightId ?? null : null
           }
@@ -229,6 +261,19 @@ export default function App() {
           onRemoveComponent={editor.removeComponent}
           onSelectComponentBlocks={editor.selectComponentBlocks}
           onAssignSelectedToComponent={editor.assignSelectedToComponent}
+          bindingDiagnostics={editor.bindingDiagnostics}
+          onCreateAnatomicalSubGroup={editor.createAnatomicalSubGroup}
+          onBindGroupToComponent={editor.bindGroupToComponent}
+          onSetGroupSecondaryBinding={editor.setGroupSecondaryBinding}
+          onBindSelectedBlocksToComponent={editor.bindSelectedBlocksToComponent}
+          onSetSelectedBlocksSecondaryBinding={editor.setSelectedBlocksSecondaryBinding}
+          onTransferSelectedBlocksToGroup={editor.transferSelectedBlocksToGroup}
+          onSplitSelectedBlocksToSubGroup={editor.splitSelectedBlocksToSubGroup}
+          onSelectUnboundBlocks={() => {
+            if (editor.bindingDiagnostics.unboundBlockIds.length > 0) {
+              editor.setSelectedIds(editor.bindingDiagnostics.unboundBlockIds);
+            }
+          }}
           onInsertStarterBlock={editor.insertStarterBlockInComponent}
           onDuplicateComponentGeometry={editor.duplicateComponentGeometry}
           onMirrorComponentGeometry={editor.mirrorComponentGeometry}
@@ -273,6 +318,17 @@ export default function App() {
           onUpdateSelectedGeometry={editor.updateSelectedGeometry}
           onStepSelectedPosition={editor.stepSelectedPosition}
           onStepSelectedSize={editor.stepSelectedSize}
+          pivotMode={editor.pivotMode}
+          cursor3d={editor.cursor3d}
+          onCursor3dChange={editor.setCursor3d}
+          onSnapCursor3dToSelection={editor.snapCursor3dToSelection}
+          customPivot={editor.customPivot}
+          onCustomPivotChange={editor.setCustomPivot}
+          onSnapCustomPivotToSelection={editor.snapCustomPivotToSelection}
+          onUpdateSelectedTransform={editor.updateSelectedTransform}
+          onResetSelectedTransform={editor.resetSelectedTransform}
+          onDeselectBlockId={editor.deselectBlockId}
+          onClearBlockSelection={editor.clearBlockSelection}
           onAddAdjacentToSelected={editor.addAdjacentToSelected}
           onPaintSelected={editor.paintSelectedBlocks}
           onApplyMaterialToSelected={editor.applyMaterialToSelected}
@@ -311,6 +367,8 @@ export default function App() {
         totalUnitVolume={editor.totalUnitVolume}
         spatialUnit={editor.spatialUnit}
         activeTool={editor.activeTool}
+        blockGizmoMode={editor.blockGizmoMode}
+        transformSpace={editor.transformSpace}
         symmetryX={editor.symmetryX}
         activeComponentName={hasEntityRig ? activeComponentName : null}
         workspaceMode={hasEntityRig ? editor.workspaceMode : undefined}

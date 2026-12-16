@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { MfsMaterial, VoxelBlock } from '../types/voxel';
 import { getMaterialById } from '../materials/materials';
 import type { BlockMap } from './voxelStore';
+import { blockTransformsMatch, hasBlockTransform } from './blockTransform';
 
 export const CHUNK_SIZE = 16;
 
@@ -73,6 +74,7 @@ export class SpatialOccupancyIndex {
     hiddenLayers?: Set<string>,
   ) {
     for (const block of blocks.values()) {
+      if (hasBlockTransform(block)) continue;
       if (block.groupId && hiddenGroups?.has(block.groupId)) continue;
       if (block.layerId && hiddenLayers?.has(block.layerId)) continue;
 
@@ -340,6 +342,7 @@ export function groupBlocksByChunk(
 ): Map<string, VoxelBlock[]> {
   const chunks = new Map<string, VoxelBlock[]>();
   for (const block of blocks.values()) {
+    if (hasBlockTransform(block)) continue;
     if (block.groupId && hiddenGroups?.has(block.groupId)) continue;
     if (block.layerId && hiddenLayers?.has(block.layerId)) continue;
     const cKey = blockOriginChunkKey(block);
@@ -416,7 +419,8 @@ function blocksMatch(a: VoxelBlock, b: VoxelBlock): boolean {
     a.color === b.color &&
     a.materialId === b.materialId &&
     a.groupId === b.groupId &&
-    a.layerId === b.layerId
+    a.layerId === b.layerId &&
+    blockTransformsMatch(a.transform, b.transform)
   );
 }
 

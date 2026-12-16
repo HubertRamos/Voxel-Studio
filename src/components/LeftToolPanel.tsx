@@ -54,7 +54,7 @@ const TOOLS: Array<{
   {
     id: 'erase',
     label: 'Apagar',
-    shortcut: 'E',
+    shortcut: 'Q',
     description: 'Remover bloco clicado',
     icon: Eraser,
   },
@@ -62,7 +62,7 @@ const TOOLS: Array<{
     id: 'select',
     label: 'Selecionar',
     shortcut: 'S',
-    description: 'Selecionar parte do personagem ou bloco (Shift+Clique para múltiplos)',
+    description: 'Selecionar e manipular 3D (W/E/R · Shift+Clique ou Caixa para múltiplos)',
     icon: BoxSelect,
   },
   {
@@ -89,7 +89,7 @@ const TOOLS: Array<{
   {
     id: 'resize',
     label: 'Redimens.',
-    shortcut: 'R',
+    shortcut: 'T',
     description: 'Expandir face +1u (Shift+Clique: encolher -1u)',
     icon: Scaling,
   },

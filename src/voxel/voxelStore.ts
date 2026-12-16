@@ -6,6 +6,19 @@ import type {
   VoxelCoord,
 } from '../types/voxel';
 import { DEFAULT_MATERIAL_ID, normalizeHexColor } from '../materials/materials';
+import {
+  BLOCK_EULER_ORDER,
+  blockTransformsMatch,
+  cloneBlockTransform,
+  getBlockQuaternion,
+  getBlockScaleVector,
+  getBlockWorldAABB,
+  getBlockWorldCenter,
+  hasBlockTransform,
+  isFreeTransformedBlockWithinBounds,
+  normalizeBlockTransform,
+} from './blockTransform';
+import * as THREE from 'three';
 
 export const WORKSPACE_MIN_X = -32;
 export const WORKSPACE_MAX_X = 32;
@@ -86,6 +99,7 @@ export function findOverlappingBlock(
 ): VoxelBlock | null {
   for (const existing of map.values()) {
     if (ignoreIds?.has(existing.id)) continue;
+    if (hasBlockTransform(existing)) continue;
     if (blocksOverlap(candidate, existing)) {
       return existing;
     }
@@ -93,26 +107,47 @@ export function findOverlappingBlock(
   return null;
 }
 
-export function isCenteredOnSymmetryX(b: Pick<VoxelBlock, 'x' | 'w'>): boolean {
+export function isCenteredOnSymmetryX(b: Pick<VoxelBlock, 'x' | 'w' | 'transform'>): boolean {
+  if (hasBlockTransform(b)) {
+    const center = getBlockWorldCenter({ ...b, y: 0, z: 0, h: 1, d: 1 });
+    return Math.abs(center.x) < 1e-6 && Math.abs(b.transform?.rotation.y ?? 0) < 1e-6 && Math.abs(b.transform?.rotation.z ?? 0) < 1e-6;
+  }
   return 2 * b.x + b.w === 0;
 }
 
 export function mirrorBlockAcrossX(b: VoxelBlock): VoxelBlock {
-  return {
+  const mirrored: VoxelBlock = {
     ...b,
     x: -(b.x + b.w),
   };
+  if (b.transform) {
+    mirrored.transform = {
+      position: {
+        x: -b.transform.position.x,
+        y: b.transform.position.y,
+        z: b.transform.position.z,
+      },
+      rotation: {
+        x: b.transform.rotation.x,
+        y: -b.transform.rotation.y,
+        z: -b.transform.rotation.z,
+      },
+      scale: { ...b.transform.scale },
+    };
+  }
+  return mirrored;
 }
 
 export function findSymmetryCounterpart(
   map: BlockMap,
   b: VoxelBlock,
 ): VoxelBlock | null {
-  if (isCenteredOnSymmetryX(b)) return null;
+  if (hasBlockTransform(b) || isCenteredOnSymmetryX(b)) return null;
   const mx = -(b.x + b.w);
   for (const candidate of map.values()) {
     if (
       candidate.id !== b.id &&
+      !hasBlockTransform(candidate) &&
       candidate.x === mx &&
       candidate.y === b.y &&
       candidate.z === b.z &&
@@ -129,7 +164,10 @@ export function findSymmetryCounterpart(
 export function cloneBlockMap(map: BlockMap): BlockMap {
   const next: BlockMap = new Map();
   for (const [id, block] of map.entries()) {
-    next.set(id, { ...block });
+    next.set(id, {
+      ...block,
+      ...(block.transform ? { transform: cloneBlockTransform(block.transform) } : {}),
+    });
   }
   return next;
 }
@@ -145,6 +183,7 @@ export function createBlockMapFromList(
       h: typeof anyRaw.h === 'number' ? anyRaw.h : 1,
       d: typeof anyRaw.d === 'number' ? anyRaw.d : 1,
     });
+    const normTransform = normalizeBlockTransform(anyRaw.transform);
     const block: VoxelBlock = {
       id: typeof anyRaw.id === 'string' && anyRaw.id.trim() ? anyRaw.id : generateBlockId(),
       x: Math.round(raw.x) || 0,
@@ -162,9 +201,25 @@ export function createBlockMapFromList(
       ...(typeof anyRaw.layerId === 'string' && anyRaw.layerId
         ? { layerId: anyRaw.layerId }
         : {}),
+      ...(normTransform ? { transform: normTransform } : {}),
+      ...(anyRaw.jointComponentId === null || typeof anyRaw.jointComponentId === 'string'
+        ? { jointComponentId: anyRaw.jointComponentId }
+        : {}),
+      ...(anyRaw.secondaryJointComponentId === null ||
+      typeof anyRaw.secondaryJointComponentId === 'string'
+        ? { secondaryJointComponentId: anyRaw.secondaryJointComponentId }
+        : {}),
+      ...(typeof anyRaw.secondaryWeight === 'number' &&
+      Number.isFinite(anyRaw.secondaryWeight)
+        ? { secondaryWeight: Math.max(0, Math.min(1, anyRaw.secondaryWeight)) }
+        : {}),
     };
-    if (!isBlockWithinBounds(block)) continue;
-    if (findOverlappingBlock(map, block)) continue;
+    if (hasBlockTransform(block)) {
+      if (!isFreeTransformedBlockWithinBounds(block)) continue;
+    } else {
+      if (!isBlockWithinBounds(block)) continue;
+      if (findOverlappingBlock(map, block)) continue;
+    }
     map.set(block.id, block);
   }
   return map;
@@ -172,7 +227,10 @@ export function createBlockMapFromList(
 
 export function serializeBlockMap(map: BlockMap): VoxelBlock[] {
   return Array.from(map.values())
-    .map((b) => ({ ...b }))
+    .map((b) => ({
+      ...b,
+      ...(b.transform ? { transform: cloneBlockTransform(b.transform) } : {}),
+    }))
     .sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x || a.id.localeCompare(b.id));
 }
 
@@ -257,6 +315,7 @@ export function applyBuildBlock(
   symmetryX: boolean,
   groupId?: string,
   layerId?: string,
+  jointComponentId?: string | null,
 ): BlockMutationResult {
   const normSize = normalizeBlockSize(size);
   const primary: VoxelBlock = {
@@ -271,6 +330,7 @@ export function applyBuildBlock(
     materialId: materialId || DEFAULT_MATERIAL_ID,
     ...(groupId ? { groupId } : {}),
     ...(layerId ? { layerId } : {}),
+    ...(jointComponentId !== undefined ? { jointComponentId } : {}),
   };
 
   if (!isBlockWithinBounds(primary)) {
@@ -647,12 +707,33 @@ export function subdivideBlocks(
 
     nextMap.delete(id);
 
+    const parentWorldCenter = hasBlockTransform(b) ? getBlockWorldCenter(b) : null;
+    const parentQuat = hasBlockTransform(b) ? getBlockQuaternion(b) : null;
+    const parentScale = hasBlockTransform(b) ? getBlockScaleVector(b) : null;
+    const parentBaseCenter = new THREE.Vector3(b.x + b.w / 2, b.y + b.h / 2, b.z + b.d / 2);
+
     let curY = b.y;
     for (const sh of ys) {
       let curZ = b.z;
       for (const sd of zs) {
         let curX = b.x;
         for (const sw of xs) {
+          let subTransform = undefined;
+          if (parentWorldCenter && parentQuat && parentScale && b.transform) {
+            const subBaseCenter = new THREE.Vector3(curX + sw / 2, curY + sh / 2, curZ + sd / 2);
+            const rel = subBaseCenter.clone().sub(parentBaseCenter);
+            rel.multiply(parentScale).applyQuaternion(parentQuat).add(parentWorldCenter);
+            subTransform = normalizeBlockTransform({
+              position: {
+                x: rel.x - subBaseCenter.x,
+                y: rel.y - subBaseCenter.y,
+                z: rel.z - subBaseCenter.z,
+              },
+              rotation: { ...b.transform.rotation },
+              scale: { ...b.transform.scale },
+            });
+          }
+
           const sub: VoxelBlock = {
             id: generateBlockId(),
             x: curX,
@@ -665,6 +746,16 @@ export function subdivideBlocks(
             materialId: b.materialId,
             ...(b.groupId ? { groupId: b.groupId } : {}),
             ...(b.layerId ? { layerId: b.layerId } : {}),
+            ...(subTransform ? { transform: subTransform } : {}),
+            ...(b.jointComponentId !== undefined
+              ? { jointComponentId: b.jointComponentId }
+              : {}),
+            ...(b.secondaryJointComponentId !== undefined
+              ? { secondaryJointComponentId: b.secondaryJointComponentId }
+              : {}),
+            ...(b.secondaryWeight !== undefined
+              ? { secondaryWeight: b.secondaryWeight }
+              : {}),
           };
           nextMap.set(sub.id, sub);
           createdIds.push(sub.id);
@@ -684,12 +775,23 @@ export function subdivideBlocks(
   };
 }
 
+function bindingKeyPart(val: string | null | undefined): string {
+  if (val === undefined) return '__inherit__';
+  if (val === null) return '__null__';
+  return val;
+}
+
 function tryMergePair(a: VoxelBlock, b: VoxelBlock): VoxelBlock | null {
   if (
     a.color !== b.color ||
     a.materialId !== b.materialId ||
     (a.groupId ?? '') !== (b.groupId ?? '') ||
-    (a.layerId ?? '') !== (b.layerId ?? '')
+    (a.layerId ?? '') !== (b.layerId ?? '') ||
+    bindingKeyPart(a.jointComponentId) !== bindingKeyPart(b.jointComponentId) ||
+    bindingKeyPart(a.secondaryJointComponentId) !==
+      bindingKeyPart(b.secondaryJointComponentId) ||
+    (a.secondaryWeight ?? 0) !== (b.secondaryWeight ?? 0) ||
+    !blockTransformsMatch(a.transform, b.transform)
   ) {
     return null;
   }
@@ -865,10 +967,13 @@ export function duplicateBlocks(
       y: b.y + offset.y,
       z: b.z + offset.z,
       ...(groupOverride !== undefined ? { groupId: groupOverride } : {}),
+      ...(b.transform ? { transform: cloneBlockTransform(b.transform) } : {}),
     }));
 
-    const valid = copies.every(
-      (c) => isBlockWithinBounds(c) && !findOverlappingBlock(map, c),
+    const valid = copies.every((c) =>
+      hasBlockTransform(c)
+        ? isFreeTransformedBlockWithinBounds(c)
+        : isBlockWithinBounds(c) && !findOverlappingBlock(map, c),
     );
     if (valid) {
       const nextMap = cloneBlockMap(map);
@@ -906,11 +1011,12 @@ export function mirrorSelectionAcrossX(
     const mirrored: VoxelBlock = mirrorBlockAcrossX({
       ...b,
       id: generateBlockId(),
+      ...(b.transform ? { transform: cloneBlockTransform(b.transform) } : {}),
     });
-    if (
-      isBlockWithinBounds(mirrored) &&
-      !findOverlappingBlock(nextMap, mirrored)
-    ) {
+    const valid = hasBlockTransform(mirrored)
+      ? isFreeTransformedBlockWithinBounds(mirrored)
+      : isBlockWithinBounds(mirrored) && !findOverlappingBlock(nextMap, mirrored);
+    if (valid) {
       nextMap.set(mirrored.id, mirrored);
       createdIds.push(mirrored.id);
     }
@@ -937,12 +1043,13 @@ export function computeModelBounds(map: BlockMap): ModelBounds | null {
   let maxZ = -Infinity;
 
   for (const b of map.values()) {
-    if (b.x < minX) minX = b.x;
-    if (b.x + b.w > maxX) maxX = b.x + b.w;
-    if (b.y < minY) minY = b.y;
-    if (b.y + b.h > maxY) maxY = b.y + b.h;
-    if (b.z < minZ) minZ = b.z;
-    if (b.z + b.d > maxZ) maxZ = b.z + b.d;
+    const aabb = getBlockWorldAABB(b);
+    if (aabb.min.x < minX) minX = aabb.min.x;
+    if (aabb.max.x > maxX) maxX = aabb.max.x;
+    if (aabb.min.y < minY) minY = aabb.min.y;
+    if (aabb.max.y > maxY) maxY = aabb.max.y;
+    if (aabb.min.z < minZ) minZ = aabb.min.z;
+    if (aabb.max.z > maxZ) maxZ = aabb.max.z;
   }
 
   return {
@@ -969,7 +1076,10 @@ export function countUniqueColors(map: BlockMap): number {
 export function computeTotalUnitVolume(map: BlockMap): number {
   let vol = 0;
   for (const b of map.values()) {
-    vol += b.w * b.h * b.d;
+    const scaleFactor = b.transform
+      ? b.transform.scale.x * b.transform.scale.y * b.transform.scale.z
+      : 1;
+    vol += b.w * b.h * b.d * scaleFactor;
   }
-  return vol;
+  return Math.round(vol * 100) / 100;
 }

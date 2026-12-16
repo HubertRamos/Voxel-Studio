@@ -67,6 +67,29 @@ export interface SpatialUnitConfig {
   label: string;
 }
 
+export interface BlockTransform {
+  position: Vector3Tuple;
+  rotation: Vector3Tuple;
+  scale: Vector3Tuple;
+}
+
+export type TransformToolMode = 'translate' | 'rotate' | 'scale';
+export type TransformSpace = 'world' | 'local';
+export type TransformPivotMode =
+  | 'block_center'
+  | 'selection_center'
+  | 'cursor_3d'
+  | 'custom_pivot';
+
+export interface TransformSnapSettings {
+  positionEnabled: boolean;
+  positionStep: number;
+  rotationEnabled: boolean;
+  rotationStepDeg: number;
+  scaleEnabled: boolean;
+  scaleStep: number;
+}
+
 export interface VoxelBlock {
   id: string;
   x: number;
@@ -79,6 +102,10 @@ export interface VoxelBlock {
   materialId: string;
   groupId?: string;
   layerId?: string;
+  transform?: BlockTransform;
+  jointComponentId?: string | null;
+  secondaryJointComponentId?: string | null;
+  secondaryWeight?: number;
 }
 
 /** Legacy 1x1x1 voxel shape accepted when importing v1.0.0 / v1.1.0 .mfs files */
@@ -99,6 +126,9 @@ export interface MfsGroup {
   locked: boolean;
   layerId?: string;
   role?: string;
+  jointComponentId?: string | null;
+  secondaryJointComponentId?: string | null;
+  secondaryWeight?: number;
 }
 
 export interface MfsLayer {

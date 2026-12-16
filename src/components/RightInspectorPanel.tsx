@@ -9,10 +9,12 @@ import {
   Grid2x2,
   Lock,
   PaintBucket,
+  RotateCcw,
   Sparkles,
   SplitSquareHorizontal,
   Trash2,
   Unlock,
+  X,
 } from 'lucide-react';
 import type {
   AnchorKind,
@@ -32,6 +34,7 @@ import type {
   ModelBounds,
   SpatialUnitConfig,
   StudioMode,
+  TransformPivotMode,
   Vector3Tuple,
   VoxelBlock,
   VoxelCoord,
@@ -43,8 +46,17 @@ import {
   type AssetCategoryField,
 } from '../assets/registry';
 import { formatCm, MAX_BLOCK_DIM, type BlockMap } from '../voxel/voxelStore';
+import {
+  getBlockEffectiveOrigin,
+  getBlockTransformOrIdentity,
+  hasBlockTransform,
+} from '../voxel/blockTransform';
 import { getMaterialById } from '../materials/materials';
 import type { PoseMap } from '../entity/kinematics';
+import {
+  getComponentDisplayName,
+  type JointBindingDiagnostics,
+} from '../entity/componentSystem';
 import { EntityStudioPanel } from './EntityStudioPanel';
 
 type InspectorTab = 'selection' | 'entity' | 'groups' | 'asset';
@@ -80,6 +92,22 @@ interface RightInspectorPanelProps {
   onRemoveComponent: (id: string) => void;
   onSelectComponentBlocks: (id: string) => void;
   onAssignSelectedToComponent: (id: string) => void;
+  bindingDiagnostics: JointBindingDiagnostics;
+  onCreateAnatomicalSubGroup: (componentId: string, name?: string) => void;
+  onBindGroupToComponent: (groupId: string, componentId: string | null) => void;
+  onSetGroupSecondaryBinding: (
+    groupId: string,
+    secondaryComponentId: string | null,
+    secondaryWeight?: number,
+  ) => void;
+  onBindSelectedBlocksToComponent: (componentId: string | null | 'inherit') => void;
+  onSetSelectedBlocksSecondaryBinding: (
+    secondaryComponentId: string | null,
+    secondaryWeight?: number,
+  ) => void;
+  onTransferSelectedBlocksToGroup: (groupId: string) => void;
+  onSplitSelectedBlocksToSubGroup: (componentId: string | null, name?: string) => void;
+  onSelectUnboundBlocks: () => void;
   onInsertStarterBlock: (id: string) => void;
   onDuplicateComponentGeometry: (id: string) => void;
   onMirrorComponentGeometry: (id: string) => void;
@@ -134,6 +162,21 @@ interface RightInspectorPanelProps {
   ) => void;
   onStepSelectedPosition: (dx: number, dy: number, dz: number) => void;
   onStepSelectedSize: (axis: 'w' | 'h' | 'd', delta: number) => void;
+  pivotMode: TransformPivotMode;
+  cursor3d: Vector3Tuple;
+  onCursor3dChange: (pos: Vector3Tuple) => void;
+  onSnapCursor3dToSelection: () => void;
+  customPivot: Vector3Tuple;
+  onCustomPivotChange: (pos: Vector3Tuple) => void;
+  onSnapCustomPivotToSelection: () => void;
+  onUpdateSelectedTransform: (
+    kind: 'pos' | 'rot' | 'scale',
+    axis: 'x' | 'y' | 'z',
+    value: number,
+  ) => void;
+  onResetSelectedTransform: () => void;
+  onDeselectBlockId: (id: string) => void;
+  onClearBlockSelection: () => void;
   onAddAdjacentToSelected: (normal: VoxelCoord) => void;
   onPaintSelected: () => void;
   onApplyMaterialToSelected: (materialId: string) => void;
@@ -218,6 +261,15 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onRemoveComponent,
   onSelectComponentBlocks,
   onAssignSelectedToComponent,
+  bindingDiagnostics,
+  onCreateAnatomicalSubGroup,
+  onBindGroupToComponent,
+  onSetGroupSecondaryBinding,
+  onBindSelectedBlocksToComponent,
+  onSetSelectedBlocksSecondaryBinding,
+  onTransferSelectedBlocksToGroup,
+  onSplitSelectedBlocksToSubGroup,
+  onSelectUnboundBlocks,
   onInsertStarterBlock,
   onDuplicateComponentGeometry,
   onMirrorComponentGeometry,
@@ -262,6 +314,17 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onUpdateSelectedGeometry,
   onStepSelectedPosition,
   onStepSelectedSize,
+  pivotMode,
+  cursor3d,
+  onCursor3dChange,
+  onSnapCursor3dToSelection,
+  customPivot,
+  onCustomPivotChange,
+  onSnapCustomPivotToSelection,
+  onUpdateSelectedTransform,
+  onResetSelectedTransform,
+  onDeselectBlockId,
+  onClearBlockSelection,
   onAddAdjacentToSelected,
   onPaintSelected,
   onApplyMaterialToSelected,
@@ -297,6 +360,8 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   const [newGroupName, setNewGroupName] = useState('');
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingGroupName, setEditingGroupName] = useState('');
+
+  const roundDisplay = (v: number) => Math.round(v * 1000) / 1000;
 
   useEffect(() => {
     if (studioMode === 'entity') {
@@ -499,6 +564,9 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             workspaceMode={workspaceMode}
             onWorkspaceModeChange={onWorkspaceModeChange}
             components={components}
+            groups={groups}
+            activeGroupId={activeGroupId}
+            bindingDiagnostics={bindingDiagnostics}
             selectedComponentId={selectedComponentId}
             isolatedComponentId={isolatedComponentId}
             blockMap={blockMap}
@@ -519,6 +587,16 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             onRemoveComponent={onRemoveComponent}
             onSelectComponentBlocks={onSelectComponentBlocks}
             onAssignSelectedToComponent={onAssignSelectedToComponent}
+            onSetActiveGroupId={onSetActiveGroupId}
+            onToggleGroupVisible={onToggleGroupVisible}
+            onCreateAnatomicalSubGroup={onCreateAnatomicalSubGroup}
+            onBindGroupToComponent={onBindGroupToComponent}
+            onSetGroupSecondaryBinding={onSetGroupSecondaryBinding}
+            onBindSelectedBlocksToComponent={onBindSelectedBlocksToComponent}
+            onSetSelectedBlocksSecondaryBinding={onSetSelectedBlocksSecondaryBinding}
+            onTransferSelectedBlocksToGroup={onTransferSelectedBlocksToGroup}
+            onSplitSelectedBlocksToSubGroup={onSplitSelectedBlocksToSubGroup}
+            onSelectUnboundBlocks={onSelectUnboundBlocks}
             onInsertStarterBlock={onInsertStarterBlock}
             onDuplicateComponentGeometry={onDuplicateComponentGeometry}
             onMirrorComponentGeometry={onMirrorComponentGeometry}
@@ -551,103 +629,256 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
               </div>
             )}
             {primarySelectedBlock ? (
-              <>
-                <div className="flex items-center justify-between">
-                  <h2 className="text-xs font-semibold text-slate-300">
-                    {selectedIds.length > 1
-                      ? `${selectedIds.length} blocos selecionados`
-                      : 'Bloco Selecionado'}
-                  </h2>
-                  <span className="font-mono-tabular text-[11px] text-amber-300">
-                    {primarySelectedBlock.w}×{primarySelectedBlock.h}×
-                    {primarySelectedBlock.d} u
-                  </span>
-                </div>
+              (() => {
+                const origin = getBlockEffectiveOrigin(primarySelectedBlock);
+                const blockTransform = getBlockTransformOrIdentity(primarySelectedBlock);
+                const isTransformed = hasBlockTransform(primarySelectedBlock);
+                const anySelectedTransformed = selectedIds.some((id) => {
+                  const b = blockMap.get(id);
+                  return b ? hasBlockTransform(b) : false;
+                });
 
-                {/* Position X Y Z */}
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-medium text-slate-400">
-                      Posição (u)
-                    </span>
-                    <span className="font-mono-tabular text-[10px] text-slate-500">
-                      {formatCm(primarySelectedBlock.x, spatialUnit.baseUnitCm)},{' '}
-                      {formatCm(primarySelectedBlock.y, spatialUnit.baseUnitCm)},{' '}
-                      {formatCm(primarySelectedBlock.z, spatialUnit.baseUnitCm)}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(
-                      [
-                        { axis: 'x', label: 'X', color: 'text-red-400', step: [1, 0, 0] },
-                        {
-                          axis: 'y',
-                          label: 'Y',
-                          color: 'text-emerald-400',
-                          step: [0, 1, 0],
-                        },
-                        { axis: 'z', label: 'Z', color: 'text-blue-400', step: [0, 0, 1] },
-                      ] as const
-                    ).map((item) => (
-                      <div
-                        key={item.axis}
-                        className="bg-[#1a1f29] border border-[#283040] rounded p-1.5 flex flex-col gap-1"
-                      >
+                return (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-xs font-semibold text-slate-300">
+                        {selectedIds.length > 1
+                          ? `${selectedIds.length} blocos selecionados`
+                          : 'Bloco Selecionado'}
+                      </h2>
+                      <span className="font-mono-tabular text-[11px] text-amber-300">
+                        {primarySelectedBlock.w}×{primarySelectedBlock.h}×
+                        {primarySelectedBlock.d} u
+                      </span>
+                    </div>
+
+                    {selectedIds.length > 1 && (
+                      <div className="bg-[#181c26] border border-[#262d3d] rounded p-2 flex flex-col gap-1.5">
                         <div className="flex items-center justify-between">
-                          <span className={`text-[10px] font-bold ${item.color}`}>
-                            {item.label}
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                            Conjunto ({selectedIds.length})
                           </span>
-                          <div className="flex items-center gap-0.5">
-                            <button
-                              type="button"
-                              aria-label={`Mover ${item.label} -1`}
-                              data-testid={`pos-dec-${item.axis}`}
-                              onClick={() =>
-                                onStepSelectedPosition(
-                                  -item.step[0],
-                                  -item.step[1],
-                                  -item.step[2],
-                                )
-                              }
-                              className="w-4 h-4 rounded bg-[#232a38] hover:bg-[#313a4e] text-[10px] text-slate-200 leading-none"
-                            >
-                              -
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Mover ${item.label} +1`}
-                              data-testid={`pos-inc-${item.axis}`}
-                              onClick={() =>
-                                onStepSelectedPosition(
-                                  item.step[0],
-                                  item.step[1],
-                                  item.step[2],
-                                )
-                              }
-                              className="w-4 h-4 rounded bg-[#232a38] hover:bg-[#313a4e] text-[10px] text-slate-200 leading-none"
-                            >
-                              +
-                            </button>
-                          </div>
+                          <button
+                            type="button"
+                            data-testid="btn-clear-multi-selection"
+                            onClick={onClearBlockSelection}
+                            className="text-[10px] text-slate-400 hover:text-amber-300 transition-colors"
+                          >
+                            Limpar
+                          </button>
                         </div>
-                        <input
-                          type="number"
-                          step={1}
-                          value={primarySelectedBlock[item.axis]}
-                          aria-label={`Posição ${item.label}`}
-                          data-testid={`pos-input-${item.axis}`}
-                          onChange={(e) =>
-                            onUpdateSelectedGeometry(
-                              item.axis,
-                              Number(e.target.value),
-                            )
-                          }
-                          className="w-full bg-[#11141a] border border-[#252c3b] rounded px-1 py-0.5 text-xs font-mono-tabular text-slate-100 text-right focus:border-amber-500 focus:outline-none"
-                        />
+                        <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                          {selectedIds.map((id) => {
+                            const blk = blockMap.get(id);
+                            if (!blk) return null;
+                            return (
+                              <span
+                                key={id}
+                                className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded bg-[#11141a] border border-[#2a3140] text-[10px] font-mono-tabular text-slate-200"
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-xs shrink-0"
+                                  style={{ backgroundColor: blk.color }}
+                                />
+                                <span>
+                                  {blk.w}×{blk.h}×{blk.d}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`Desselecionar bloco ${id}`}
+                                  onClick={() => onDeselectBlockId(id)}
+                                  className="text-slate-400 hover:text-red-400 p-0.5 leading-none"
+                                >
+                                  <X className="w-2.5 h-2.5" />
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
                       </div>
-                    ))}
-                  </div>
-                </div>
+                    )}
+
+                    {/* Position X Y Z */}
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-slate-400">
+                          Posição (u)
+                        </span>
+                        <span className="font-mono-tabular text-[10px] text-slate-500">
+                          {formatCm(origin.x, spatialUnit.baseUnitCm)},{' '}
+                          {formatCm(origin.y, spatialUnit.baseUnitCm)},{' '}
+                          {formatCm(origin.z, spatialUnit.baseUnitCm)}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { axis: 'x', label: 'X', color: 'text-red-400', step: [1, 0, 0] },
+                            {
+                              axis: 'y',
+                              label: 'Y',
+                              color: 'text-emerald-400',
+                              step: [0, 1, 0],
+                            },
+                            { axis: 'z', label: 'Z', color: 'text-blue-400', step: [0, 0, 1] },
+                          ] as const
+                        ).map((item) => (
+                          <div
+                            key={item.axis}
+                            className="bg-[#1a1f29] border border-[#283040] rounded p-1.5 flex flex-col gap-1"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className={`text-[10px] font-bold ${item.color}`}>
+                                {item.label}
+                              </span>
+                              <div className="flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  aria-label={`Mover ${item.label} -1`}
+                                  data-testid={`pos-dec-${item.axis}`}
+                                  onClick={() =>
+                                    onStepSelectedPosition(
+                                      -item.step[0],
+                                      -item.step[1],
+                                      -item.step[2],
+                                    )
+                                  }
+                                  className="w-4 h-4 rounded bg-[#232a38] hover:bg-[#313a4e] text-[10px] text-slate-200 leading-none"
+                                >
+                                  -
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Mover ${item.label} +1`}
+                                  data-testid={`pos-inc-${item.axis}`}
+                                  onClick={() =>
+                                    onStepSelectedPosition(
+                                      item.step[0],
+                                      item.step[1],
+                                      item.step[2],
+                                    )
+                                  }
+                                  className="w-4 h-4 rounded bg-[#232a38] hover:bg-[#313a4e] text-[10px] text-slate-200 leading-none"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+                            <input
+                              type="number"
+                              step={0.5}
+                              value={roundDisplay(origin[item.axis])}
+                              aria-label={`Posição ${item.label}`}
+                              data-testid={`pos-input-${item.axis}`}
+                              onChange={(e) => {
+                                const parsed = Number(e.target.value);
+                                if (!Number.isFinite(parsed)) return;
+                                if (isTransformed) {
+                                  onUpdateSelectedTransform('pos', item.axis, parsed);
+                                } else {
+                                  onUpdateSelectedGeometry(item.axis, parsed);
+                                }
+                              }}
+                              className="w-full bg-[#11141a] border border-[#252c3b] rounded px-1 py-0.5 text-xs font-mono-tabular text-slate-100 text-right focus:border-amber-500 focus:outline-none"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Free Rotation (°) & Scale (×) */}
+                    <div className="flex flex-col gap-2 pt-2 border-t border-[#222836]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-slate-400">
+                          Rotação (°)
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="btn-reset-transform"
+                          disabled={!isTransformed && !anySelectedTransformed}
+                          onClick={onResetSelectedTransform}
+                          title="Redefinir deslocamento livre, rotação e escala"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-slate-300 bg-[#1a1f29] hover:bg-[#242b38] border border-[#283040] disabled:opacity-40 disabled:pointer-events-none"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Resetar</span>
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { axis: 'x', label: 'X', color: 'text-red-400' },
+                            { axis: 'y', label: 'Y', color: 'text-emerald-400' },
+                            { axis: 'z', label: 'Z', color: 'text-blue-400' },
+                          ] as const
+                        ).map((item) => (
+                          <div
+                            key={item.axis}
+                            className="bg-[#1a1f29] border border-[#283040] rounded p-1.5 flex flex-col gap-1"
+                          >
+                            <span className={`text-[10px] font-bold ${item.color}`}>
+                              {item.label}°
+                            </span>
+                            <input
+                              type="number"
+                              step={1}
+                              value={roundDisplay(blockTransform.rotation[item.axis])}
+                              aria-label={`Rotação ${item.label}`}
+                              data-testid={`rot-input-${item.axis}`}
+                              onChange={(e) => {
+                                const parsed = Number(e.target.value);
+                                if (Number.isFinite(parsed)) {
+                                  onUpdateSelectedTransform('rot', item.axis, parsed);
+                                }
+                              }}
+                              className="w-full bg-[#11141a] border border-[#252c3b] rounded px-1 py-0.5 text-xs font-mono-tabular text-slate-100 text-right focus:border-amber-500 focus:outline-none"
+                            />
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-slate-400">
+                          Escala Livre (×)
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-mono-tabular">
+                          {proportionLock ? 'Proporcional' : 'Independente'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { axis: 'x', label: 'X', color: 'text-red-400' },
+                            { axis: 'y', label: 'Y', color: 'text-emerald-400' },
+                            { axis: 'z', label: 'Z', color: 'text-blue-400' },
+                          ] as const
+                        ).map((item) => (
+                          <div
+                            key={item.axis}
+                            className="bg-[#1a1f29] border border-[#283040] rounded p-1.5 flex flex-col gap-1"
+                          >
+                            <span className={`text-[10px] font-bold ${item.color}`}>
+                              {item.label}×
+                            </span>
+                            <input
+                              type="number"
+                              min={0.05}
+                              step={0.1}
+                              value={roundDisplay(blockTransform.scale[item.axis])}
+                              aria-label={`Escala ${item.label}`}
+                              data-testid={`scale-input-${item.axis}`}
+                              onChange={(e) => {
+                                const parsed = Number(e.target.value);
+                                if (Number.isFinite(parsed)) {
+                                  onUpdateSelectedTransform('scale', item.axis, parsed);
+                                }
+                              }}
+                              className="w-full bg-[#11141a] border border-[#252c3b] rounded px-1 py-0.5 text-xs font-mono-tabular text-slate-100 text-right focus:border-amber-500 focus:outline-none"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
 
                 {/* Dimensions W H D + Proportion Lock */}
                 <div className="flex flex-col gap-1.5 pt-2 border-t border-[#222836]">
@@ -861,7 +1092,9 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                     <span>Remover Seleção (Del)</span>
                   </button>
                 </div>
-              </>
+                  </>
+                );
+              })()
             ) : (
               <div className="py-4 text-xs text-slate-400 leading-relaxed flex flex-col gap-2">
                 <p>
@@ -869,13 +1102,72 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                   <strong className="text-slate-200 font-medium">
                     Selecionar (S)
                   </strong>{' '}
-                  ou clique diretamente com qualquer ferramenta de edição.
+                  ou as ferramentas{' '}
+                  <strong className="text-slate-200 font-medium">
+                    Mover (W) · Girar (E) · Escalar (R)
+                  </strong>{' '}
+                  para manipular blocos diretamente na viewport.
                 </p>
                 <p className="text-[11px] text-slate-500">
                   Dica: use <strong className="text-slate-300">Shift + Clique</strong>{' '}
-                  com Selecionar para selecionar múltiplos blocos e uni-los em um
-                  volume único.
+                  ou arraste com caixa de seleção para manipular múltiplos blocos ao mesmo tempo.
                 </p>
+              </div>
+            )}
+
+            {/* 3D Cursor & Custom Pivot Coordinates */}
+            {(pivotMode === 'cursor_3d' || pivotMode === 'custom_pivot') && (
+              <div className="flex flex-col gap-1.5 pt-2 border-t border-[#222836]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-amber-300">
+                    {pivotMode === 'cursor_3d' ? 'Cursor 3D (Alt + Dir.)' : 'Pivô Personalizado'}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="btn-snap-pivot-to-selection"
+                    onClick={
+                      pivotMode === 'cursor_3d'
+                        ? onSnapCursor3dToSelection
+                        : onSnapCustomPivotToSelection
+                    }
+                    className="px-1.5 py-0.5 rounded text-[10px] font-medium text-slate-200 bg-[#1a1f29] hover:bg-[#252c3b] border border-[#283040]"
+                  >
+                    Centralizar
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(['x', 'y', 'z'] as const).map((axis) => {
+                    const activeCoord = pivotMode === 'cursor_3d' ? cursor3d : customPivot;
+                    return (
+                      <label
+                        key={axis}
+                        className="flex items-center gap-1 bg-[#1a1f29] border border-[#283040] rounded px-1.5 py-1"
+                      >
+                        <span className="text-[10px] font-semibold uppercase text-slate-400">
+                          {axis}
+                        </span>
+                        <input
+                          type="number"
+                          step={0.5}
+                          value={roundDisplay(activeCoord[axis])}
+                          aria-label={`Pivô ${axis.toUpperCase()}`}
+                          data-testid={`pivot-coord-${axis}`}
+                          onChange={(e) => {
+                            const parsed = Number(e.target.value);
+                            if (!Number.isFinite(parsed)) return;
+                            const next = { ...activeCoord, [axis]: parsed };
+                            if (pivotMode === 'cursor_3d') {
+                              onCursor3dChange(next);
+                            } else {
+                              onCustomPivotChange(next);
+                            }
+                          }}
+                          className="w-full min-w-0 bg-transparent text-xs font-mono-tabular text-slate-100 focus:outline-none text-right"
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
@@ -1048,6 +1340,33 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                           </button>
                         )}
                       </div>
+
+                      {components.length > 0 && (
+                        <div className="flex items-center gap-1.5 text-[10px]">
+                          <span className="text-slate-400 shrink-0">Junta:</span>
+                          <select
+                            aria-label={`Vínculo do grupo ${grp.name}`}
+                            value={
+                              grp.jointComponentId === null
+                                ? ''
+                                : grp.jointComponentId ??
+                                  components.find((c) => c.groupId === grp.id)?.id ??
+                                  ''
+                            }
+                            onChange={(e) =>
+                              onBindGroupToComponent(grp.id, e.target.value || null)
+                            }
+                            className="flex-1 min-w-0 bg-[#11141a] border border-[#2a3140] rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+                          >
+                            <option value="">Sem vínculo (estático)</option>
+                            {components.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {getComponentDisplayName(c)}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-between gap-1 text-[10px] font-mono-tabular text-slate-400">
                         <span>Mover:</span>

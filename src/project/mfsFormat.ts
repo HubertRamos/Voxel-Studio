@@ -33,6 +33,11 @@ import {
   type BlockMap,
 } from '../voxel/voxelStore';
 import {
+  hasBlockTransform,
+  isFreeTransformedBlockWithinBounds,
+  normalizeBlockTransform,
+} from '../voxel/blockTransform';
+import {
   createDefaultMaterials,
   DEFAULT_MATERIAL_ID,
   normalizeHexColor,
@@ -433,6 +438,20 @@ function sanitizeGroups(raw: unknown): MfsGroup[] {
       locked: Boolean(g.locked),
       layerId: typeof g.layerId === 'string' ? g.layerId : undefined,
       role: typeof g.role === 'string' ? g.role : undefined,
+      ...(g.jointComponentId === null
+        ? { jointComponentId: null }
+        : typeof g.jointComponentId === 'string' && g.jointComponentId.trim()
+          ? { jointComponentId: g.jointComponentId.trim() }
+          : {}),
+      ...(g.secondaryJointComponentId === null
+        ? { secondaryJointComponentId: null }
+        : typeof g.secondaryJointComponentId === 'string' &&
+            g.secondaryJointComponentId.trim()
+          ? { secondaryJointComponentId: g.secondaryJointComponentId.trim() }
+          : {}),
+      ...(typeof g.secondaryWeight === 'number' && Number.isFinite(g.secondaryWeight)
+        ? { secondaryWeight: Math.max(0, Math.min(1, g.secondaryWeight)) }
+        : {}),
     });
   }
   return out;
@@ -716,6 +735,16 @@ export function parseMfsFileWithInfo(rawText: string): ParseMfsResult {
     }
     seenIds.add(id);
 
+    let parsedTransform = undefined;
+    if (raw.transform && typeof raw.transform === 'object') {
+      const rt = raw.transform as Record<string, unknown>;
+      parsedTransform = normalizeBlockTransform({
+        position: parseVector3(rt.position, { x: 0, y: 0, z: 0 }),
+        rotation: parseVector3(rt.rotation, { x: 0, y: 0, z: 0 }),
+        scale: parseVector3(rt.scale, { x: 1, y: 1, z: 1 }),
+      });
+    }
+
     const block: VoxelBlock = {
       id,
       x: Math.round(raw.x) || 0,
@@ -729,14 +758,39 @@ export function parseMfsFileWithInfo(rawText: string): ParseMfsResult {
         typeof raw.materialId === 'string' && materialIds.has(raw.materialId)
           ? raw.materialId
           : DEFAULT_MATERIAL_ID,
+      ...(parsedTransform ? { transform: parsedTransform } : {}),
     };
 
     if (typeof raw.groupId === 'string' && raw.groupId) block.groupId = raw.groupId;
     if (typeof raw.layerId === 'string' && raw.layerId) block.layerId = raw.layerId;
+    if (raw.jointComponentId === null) {
+      block.jointComponentId = null;
+    } else if (typeof raw.jointComponentId === 'string' && raw.jointComponentId.trim()) {
+      block.jointComponentId = raw.jointComponentId.trim();
+    }
+    if (raw.secondaryJointComponentId === null) {
+      block.secondaryJointComponentId = null;
+    } else if (
+      typeof raw.secondaryJointComponentId === 'string' &&
+      raw.secondaryJointComponentId.trim()
+    ) {
+      block.secondaryJointComponentId = raw.secondaryJointComponentId.trim();
+    }
+    if (typeof raw.secondaryWeight === 'number' && Number.isFinite(raw.secondaryWeight)) {
+      block.secondaryWeight = Math.max(0, Math.min(1, raw.secondaryWeight));
+    }
 
-    if (!isBlockWithinBounds(block)) continue;
-    if (validatedBlocks.some((existing) => blocksOverlap(existing, block))) {
-      continue;
+    if (hasBlockTransform(block)) {
+      if (!isFreeTransformedBlockWithinBounds(block)) continue;
+    } else {
+      if (!isBlockWithinBounds(block)) continue;
+      if (
+        validatedBlocks.some(
+          (existing) => !hasBlockTransform(existing) && blocksOverlap(existing, block),
+        )
+      ) {
+        continue;
+      }
     }
 
     validatedBlocks.push(block);

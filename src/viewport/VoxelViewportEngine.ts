@@ -8,13 +8,35 @@ import type {
   CameraProjectionMode,
   EntityComponent,
   MfsAnchorPoint,
+  MfsGroup,
   MfsMaterial,
   ToolId,
+  TransformPivotMode,
+  TransformSnapSettings,
+  TransformSpace,
+  TransformToolMode,
   Vector3Tuple,
   VoxelBlock,
   VoxelCoord,
   WorkspaceMode,
 } from '../types/voxel';
+import {
+  applyRotationDeltaAroundPivot,
+  applyScaleDeltaAroundPivot,
+  applyTranslationDeltaToBlocks,
+  BLOCK_EULER_ORDER,
+  buildTransformedBlockGeometry,
+  DEFAULT_TRANSFORM_SNAP_SETTINGS,
+  getBlockQuaternion,
+  getBlockScaleVector,
+  getBlockTransformOrIdentity,
+  getBlockWorldAABB,
+  getBlockWorldCenter,
+  getBlockWorldCorners,
+  hasBlockTransform,
+  resolveTransformPivot,
+  sanitizeScaleValue,
+} from '../voxel/blockTransform';
 import {
   blocksOverlap,
   clampInt,
@@ -40,8 +62,11 @@ import {
 } from '../voxel/voxelMesher';
 import { createDefaultMaterials } from '../materials/materials';
 import {
+  getGroupsBoundToComponent,
   orderComponentsTopologically,
-  partitionBlocksByGroup,
+  partitionBlocksByJointComponent,
+  resolveBlockBinding,
+  resolveBlockJointComponentId,
 } from '../entity/componentSystem';
 import {
   clampJointRotation,
@@ -66,6 +91,24 @@ export interface ViewportHitInfo {
 
 export type GizmoMode = 'translate' | 'rotate';
 
+export interface BlockGizmoPreview {
+  mode: TransformToolMode;
+  space: TransformSpace;
+  pivotMode: TransformPivotMode;
+  position: Vector3Tuple;
+  rotation: Vector3Tuple;
+  scale: Vector3Tuple;
+  deltaAngleDeg: number;
+  count: number;
+}
+
+export interface MarqueeRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface ViewportCallbacks {
   onViewportAction: (
     tool: ToolId,
@@ -85,6 +128,12 @@ export interface ViewportCallbacks {
     position: Vector3Tuple,
     rotation?: Vector3Tuple,
   ) => void;
+  onCommitBlockTransforms?: (updatedBlocks: VoxelBlock[]) => void;
+  onBlockGizmoPreview?: (preview: BlockGizmoPreview | null) => void;
+  onMarqueeChange?: (rect: MarqueeRect | null) => void;
+  onMarqueeSelect?: (blockIds: string[], additive: boolean) => void;
+  onClearBlockSelection?: () => void;
+  onSetCursor3d?: (pos: Vector3Tuple) => void;
 }
 
 // Pre-allocated scratch helpers (zero GC inside render/raycast loops)
@@ -223,6 +272,26 @@ export class VoxelViewportEngine {
   private gizmoDragStartPivot: Vector3Tuple = { x: 0, y: 0, z: 0 };
   private gizmoDragStartOffset: Vector3Tuple = { x: 0, y: 0, z: 0 };
   private gizmoDragStartPos = new THREE.Vector3();
+
+  // Free 3D Block Transform state
+  private blockGizmoMode: TransformToolMode = 'translate';
+  private transformSpace: TransformSpace = 'world';
+  private pivotMode: TransformPivotMode = 'selection_center';
+  private cursor3d: Vector3Tuple = { x: 0, y: 0, z: 0 };
+  private customPivot: Vector3Tuple = { x: 0, y: 0, z: 0 };
+  private proportionalScale = false;
+  private snapSettings: TransformSnapSettings = { ...DEFAULT_TRANSFORM_SNAP_SETTINGS };
+  private marqueeMode = false;
+
+  private dragActiveForBlocks = false;
+  private dragEscCancelled = false;
+  private dragInitialBlocks: VoxelBlock[] = [];
+  private dragCurrentBlocks: VoxelBlock[] | null = null;
+  private dragStartProxyQuat = new THREE.Quaternion();
+  private dragStartProxyScale = new THREE.Vector3(1, 1, 1);
+  private dragPivot: Vector3Tuple = { x: 0, y: 0, z: 0 };
+  private dragGizmoQuat = new THREE.Quaternion();
+
   private pmremEnv: THREE.WebGLRenderTarget;
 
   private unitColorMap: THREE.CanvasTexture;
@@ -231,6 +300,8 @@ export class VoxelViewportEngine {
   private floorTexture: THREE.CanvasTexture;
 
   private modelRoot = new THREE.Group();
+  private transformedBlocksGroup = new THREE.Group();
+  private transformedMeshes = new Map<string, THREE.Mesh>();
   private articulatedRoot = new THREE.Group();
   private skeletonRoot = new THREE.Group();
   private chunkGroups = new Map<string, THREE.Group>();
@@ -248,19 +319,24 @@ export class VoxelViewportEngine {
   private materials: MfsMaterial[] = createDefaultMaterials();
   private hiddenGroups = new Set<string>();
   private hiddenLayers = new Set<string>();
+  private lockedGroups = new Set<string>();
+  private lockedLayers = new Set<string>();
 
   // Entity / Articulated state
   private workspaceMode: WorkspaceMode = 'sculpt';
   private components: EntityComponent[] = [];
+  private groups: MfsGroup[] = [];
   private poseRotations: PoseMap = {};
   private selectedComponentId: string | null = null;
   private isolatedComponentId: string | null = null;
   private anchors: MfsAnchorPoint[] = [];
   private selectedAnchorId: string | null = null;
   private showSkeletonGuide = true;
+  private showGeometry = true;
   private showJoints = true;
   private showGuides = true;
   private showConnectionPoints = false;
+  private showBindingLinks = false;
   private lastEntitySignature = '';
   private tutorialHighlightId: string | null = null;
   private tutorialSecondaryIds: string[] = [];
@@ -272,11 +348,15 @@ export class VoxelViewportEngine {
   private guidePickTargets: THREE.Mesh[] = [];
   private anchorOverlayGroup = new THREE.Group();
   private anchorPickTargets: THREE.Mesh[] = [];
+  private bindingOverlayGroup = new THREE.Group();
 
   private symmetryPlaneGroup: THREE.Group;
   private pivotMarkerGroup: THREE.Group;
+  private cursor3dGroup: THREE.Group;
+  private rotationArcGroup = new THREE.Group();
   private activePartHighlightGroup = new THREE.Group();
   private selectionGroup = new THREE.Group();
+  private selectionVisualWrappers = new Map<string, THREE.Group>();
   private selectionUnitGeo: THREE.BoxGeometry;
   private selectionUnitEdgeGeo: THREE.EdgesGeometry;
   private selectionBoxMat: THREE.MeshBasicMaterial;
@@ -294,6 +374,10 @@ export class VoxelViewportEngine {
   private pointerDownPos = { x: 0, y: 0, button: -1 };
   private lastHoverTime = 0;
   private suppressNextPointerUp = false;
+  private marqueePending = false;
+  private marqueeDragging = false;
+  private marqueeAdditive = false;
+  private marqueeStart = { x: 0, y: 0 };
 
   private activeTool: ToolId = 'build';
   private activeColor = '#f59e0b';
@@ -392,13 +476,15 @@ export class VoxelViewportEngine {
       this.activeCamera,
       this.renderer.domElement,
     );
-    this.transformControls.size = 0.72;
+    this.transformControls.size = 0.78;
     this.transformControls.addEventListener('dragging-changed', (event) => {
       const dragging = Boolean((event as unknown as { value: unknown }).value);
       this.controls.enabled = !dragging;
       if (dragging) {
         this.suppressNextPointerUp = true;
         this.captureGizmoDragStart();
+      } else {
+        this.finishGizmoDrag();
       }
       this.requestRender();
     });
@@ -423,6 +509,7 @@ export class VoxelViewportEngine {
     this.unitBumpMap = bumpMap;
     this.unitRoughMap = roughnessMap;
 
+    this.modelRoot.add(this.transformedBlocksGroup);
     this.scene.add(this.modelRoot);
     this.scene.add(this.articulatedRoot);
     this.articulatedRoot.visible = false;
@@ -431,6 +518,7 @@ export class VoxelViewportEngine {
     this.scene.add(this.guideOverlayGroup);
     this.scene.add(this.jointOverlayGroup);
     this.scene.add(this.anchorOverlayGroup);
+    this.scene.add(this.bindingOverlayGroup);
 
     this.symmetryPlaneGroup = this.createSymmetryPlane();
     this.symmetryPlaneGroup.visible = false;
@@ -439,6 +527,12 @@ export class VoxelViewportEngine {
     this.pivotMarkerGroup = this.createPivotMarker();
     this.pivotMarkerGroup.visible = false;
     this.scene.add(this.pivotMarkerGroup);
+
+    this.cursor3dGroup = this.createCursor3dMarker();
+    this.cursor3dGroup.visible = false;
+    this.scene.add(this.cursor3dGroup);
+
+    this.scene.add(this.rotationArcGroup);
 
     this.scene.add(this.activePartHighlightGroup);
 
@@ -752,6 +846,65 @@ export class VoxelViewportEngine {
     return group;
   }
 
+  private createCursor3dMarker(): THREE.Group {
+    const group = new THREE.Group();
+    group.renderOrder = 26;
+
+    const ringGeo = new THREE.RingGeometry(0.45, 0.56, 28);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ring = new THREE.Mesh(
+      ringGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthTest: false,
+      }),
+    );
+    ring.renderOrder = 26;
+    ring.raycast = () => {};
+    group.add(ring);
+
+    const vRingGeo = new THREE.RingGeometry(0.45, 0.54, 28);
+    const vRing = new THREE.Mesh(
+      vRingGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xe879f9,
+        transparent: true,
+        opacity: 0.65,
+        side: THREE.DoubleSide,
+        depthTest: false,
+      }),
+    );
+    vRing.renderOrder = 26;
+    vRing.raycast = () => {};
+    group.add(vRing);
+
+    const pts = [
+      new THREE.Vector3(-0.95, 0, 0),
+      new THREE.Vector3(0.95, 0, 0),
+      new THREE.Vector3(0, -0.95, 0),
+      new THREE.Vector3(0, 0.95, 0),
+      new THREE.Vector3(0, 0, -0.95),
+      new THREE.Vector3(0, 0, 0.95),
+    ];
+    const cross = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({
+        color: 0x67e8f9,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+      }),
+    );
+    cross.renderOrder = 26;
+    cross.raycast = () => {};
+    group.add(cross);
+
+    return group;
+  }
+
   private createHighlightBox(
     fillMat: THREE.MeshBasicMaterial,
     edgeMat: THREE.LineBasicMaterial,
@@ -810,6 +963,9 @@ export class VoxelViewportEngine {
     for (const c of this.components) {
       if (!c.visible) {
         next.add(c.groupId);
+        for (const boundGrp of getGroupsBoundToComponent(this.groups, this.components, c.id)) {
+          next.add(boundGrp.id);
+        }
       }
     }
     if (this.isolatedComponentId) {
@@ -818,6 +974,9 @@ export class VoxelViewportEngine {
         for (const c of this.components) {
           if (c.id !== isolated.id) {
             next.add(c.groupId);
+            for (const boundGrp of getGroupsBoundToComponent(this.groups, this.components, c.id)) {
+              next.add(boundGrp.id);
+            }
           }
         }
       }
@@ -825,40 +984,85 @@ export class VoxelViewportEngine {
     return next;
   }
 
-  public syncSceneData(params: {
-    blocks: BlockMap;
-    materials: MfsMaterial[];
-    hiddenGroups: Set<string>;
-    hiddenLayers: Set<string>;
-  }) {
-    this.blockMap = params.blocks;
-    this.materials = params.materials;
-    this.hiddenGroups = params.hiddenGroups;
-    this.hiddenLayers = params.hiddenLayers;
+  private isBlockLocked(b: VoxelBlock): boolean {
+    if (b.groupId && this.lockedGroups.has(b.groupId)) return true;
+    if (b.layerId && this.lockedLayers.has(b.layerId)) return true;
+    return false;
+  }
 
-    const effectiveHiddenGroups = this.computeEffectiveHiddenGroups();
-    const matSig = params.materials
-      .map(
-        (m) =>
-          `${m.id}:${m.roughness}:${m.metalness}:${m.opacity}:${m.emissive}:${m.emissiveIntensity}`,
-      )
-      .join('|');
-    const hiddenKey = `${Array.from(effectiveHiddenGroups).sort().join(',')}|${Array.from(
-      params.hiddenLayers,
-    )
-      .sort()
-      .join(',')}|${this.isolatedComponentId ?? ''}`;
-
-    const materialsChanged = matSig !== this.prevMaterialsSig;
-    if (materialsChanged) {
-      for (const m of params.materials) {
-        this.getOrUpdateThreeMaterial(m);
+  private isBlockVisible(b: VoxelBlock, effectiveHiddenGroups: Set<string>): boolean {
+    if (b.groupId && effectiveHiddenGroups.has(b.groupId)) return false;
+    if (b.layerId && this.hiddenLayers.has(b.layerId)) return false;
+    if (this.components.length > 0 && typeof b.jointComponentId === 'string') {
+      const target = this.components.find((c) => c.id === b.jointComponentId);
+      if (target && !target.visible) return false;
+      if (this.isolatedComponentId && b.jointComponentId !== this.isolatedComponentId) {
+        return false;
       }
     }
+    return true;
+  }
 
+  private rebuildTransformedMeshes(
+    blocks: BlockMap,
+    materials: MfsMaterial[],
+    effectiveHiddenGroups: Set<string>,
+    extraIds?: Set<string>,
+  ) {
+    this.clearGroupDisposing(this.transformedBlocksGroup);
+    this.transformedMeshes.clear();
+
+    for (const blk of blocks.values()) {
+      if (!hasBlockTransform(blk) && !(extraIds && extraIds.has(blk.id))) continue;
+      if (!this.isBlockVisible(blk, effectiveHiddenGroups)) continue;
+
+      const geo = buildTransformedBlockGeometry(blk);
+      const matDef =
+        materials.find((m) => m.id === blk.materialId) ?? materials[0];
+      const threeMat = this.getOrUpdateThreeMaterial(matDef);
+
+      const mesh = new THREE.Mesh(geo, threeMat);
+      mesh.castShadow = !this.isSoftwareGl && matDef.opacity >= 0.999;
+      mesh.receiveShadow = !this.isSoftwareGl;
+      if (matDef.opacity < 0.999) {
+        mesh.renderOrder = 5;
+      }
+      mesh.userData.blockId = blk.id;
+
+      const center = getBlockWorldCenter(blk);
+      mesh.position.copy(center);
+      mesh.quaternion.copy(getBlockQuaternion(blk));
+      mesh.scale.copy(getBlockScaleVector(blk));
+
+      this.transformedBlocksGroup.add(mesh);
+      this.transformedMeshes.set(blk.id, mesh);
+    }
+  }
+
+  private refreshRaycastTargets() {
+    const targets: THREE.Mesh[] = [];
+    for (const group of this.chunkGroups.values()) {
+      for (const child of group.children) {
+        if (child instanceof THREE.Mesh) targets.push(child);
+      }
+    }
+    for (const mesh of this.transformedMeshes.values()) {
+      targets.push(mesh);
+    }
+    this.raycastTargets = targets;
+  }
+
+  private rebuildChunksForMap(
+    chunkSourceBlocks: BlockMap,
+    materials: MfsMaterial[],
+    effectiveHiddenGroups: Set<string>,
+    hiddenLayers: Set<string>,
+    hiddenKey: string,
+    materialsChanged: boolean,
+  ) {
     const diff = computeDirtyChunks(
       this.prevBlocks,
-      params.blocks,
+      chunkSourceBlocks,
       this.prevHiddenKey,
       hiddenKey,
       materialsChanged,
@@ -866,15 +1070,15 @@ export class VoxelViewportEngine {
 
     if (diff.dirtyChunkKeys.size > 0 || diff.fullRebuild) {
       this.occupancyIndex = new SpatialOccupancyIndex(
-        params.blocks,
-        params.materials,
+        chunkSourceBlocks,
+        materials,
         effectiveHiddenGroups,
-        params.hiddenLayers,
+        hiddenLayers,
       );
       const chunksMap = groupBlocksByChunk(
-        params.blocks,
+        chunkSourceBlocks,
         effectiveHiddenGroups,
-        params.hiddenLayers,
+        hiddenLayers,
       );
 
       for (const cKey of diff.dirtyChunkKeys) {
@@ -896,7 +1100,7 @@ export class VoxelViewportEngine {
           cKey,
           chunkBlocks,
           this.occupancyIndex,
-          params.materials,
+          materials,
         );
 
         const group = new THREE.Group();
@@ -910,7 +1114,7 @@ export class VoxelViewportEngine {
           geo.computeBoundingSphere();
 
           const matDef =
-            params.materials.find((m) => m.id === batch.materialId) ?? params.materials[0];
+            materials.find((m) => m.id === batch.materialId) ?? materials[0];
           const threeMat = this.getOrUpdateThreeMaterial(matDef);
 
           const mesh = new THREE.Mesh(geo, threeMat);
@@ -925,17 +1129,59 @@ export class VoxelViewportEngine {
         this.modelRoot.add(group);
         this.chunkGroups.set(cKey, group);
       }
-
-      const targets: THREE.Mesh[] = [];
-      for (const group of this.chunkGroups.values()) {
-        for (const child of group.children) {
-          if (child instanceof THREE.Mesh) targets.push(child);
-        }
-      }
-      this.raycastTargets = targets;
     }
 
-    this.prevBlocks = cloneBlockMap(params.blocks);
+    this.prevBlocks = cloneBlockMap(chunkSourceBlocks);
+  }
+
+  public syncSceneData(params: {
+    blocks: BlockMap;
+    materials: MfsMaterial[];
+    hiddenGroups: Set<string>;
+    hiddenLayers: Set<string>;
+    lockedGroups?: Set<string>;
+    lockedLayers?: Set<string>;
+    groups?: MfsGroup[];
+  }) {
+    this.blockMap = params.blocks;
+    this.materials = params.materials;
+    this.hiddenGroups = params.hiddenGroups;
+    this.hiddenLayers = params.hiddenLayers;
+    if (params.lockedGroups) this.lockedGroups = params.lockedGroups;
+    if (params.lockedLayers) this.lockedLayers = params.lockedLayers;
+    if (params.groups) this.groups = params.groups;
+
+    const effectiveHiddenGroups = this.computeEffectiveHiddenGroups();
+    const matSig = params.materials
+      .map(
+        (m) =>
+          `${m.id}:${m.roughness}:${m.metalness}:${m.opacity}:${m.emissive}:${m.emissiveIntensity}`,
+      )
+      .join('|');
+    const hiddenKey = `${Array.from(effectiveHiddenGroups).sort().join(',')}|${Array.from(
+      params.hiddenLayers,
+    )
+      .sort()
+      .join(',')}|${this.isolatedComponentId ?? ''}`;
+
+    const materialsChanged = matSig !== this.prevMaterialsSig;
+    if (materialsChanged) {
+      for (const m of params.materials) {
+        this.getOrUpdateThreeMaterial(m);
+      }
+    }
+
+    this.rebuildChunksForMap(
+      params.blocks,
+      params.materials,
+      effectiveHiddenGroups,
+      params.hiddenLayers,
+      hiddenKey,
+      materialsChanged,
+    );
+    this.rebuildTransformedMeshes(params.blocks, params.materials, effectiveHiddenGroups);
+    this.refreshRaycastTargets();
+
     this.prevHiddenKey = hiddenKey;
     this.prevMaterialsSig = matSig;
 
@@ -945,21 +1191,25 @@ export class VoxelViewportEngine {
     this.updateOverlays();
     this.updateSelectionVisual();
     this.updateHoverVisuals();
+    this.syncTransformGizmo();
     this.requestRender();
   }
 
   public syncEntityState(params: {
     workspaceMode: WorkspaceMode;
     components: EntityComponent[];
+    groups?: MfsGroup[];
     poseRotations: PoseMap;
     selectedComponentId: string | null;
     isolatedComponentId: string | null;
     anchors: MfsAnchorPoint[];
     selectedAnchorId: string | null;
     showSkeletonGuide?: boolean;
+    showGeometry?: boolean;
     showJoints: boolean;
     showGuides: boolean;
     showConnectionPoints: boolean;
+    showBindingLinks?: boolean;
     gizmoMode: GizmoMode;
   }) {
     const isolationChanged = this.isolatedComponentId !== params.isolatedComponentId;
@@ -970,6 +1220,13 @@ export class VoxelViewportEngine {
       .map((c) => `${c.id}:${c.visible ? 1 : 0}`)
       .join('|');
     const visibilityChanged = visibilitySigBefore !== visibilitySigAfter;
+    const groupsSigBefore = this.groups
+      .map((g) => `${g.id}:${g.jointComponentId ?? ''}:${g.visible ? 1 : 0}`)
+      .join('|');
+    const groupsSigAfter = (params.groups ?? this.groups)
+      .map((g) => `${g.id}:${g.jointComponentId ?? ''}:${g.visible ? 1 : 0}`)
+      .join('|');
+    const groupBindingChanged = groupsSigBefore !== groupsSigAfter;
     const entitySignature =
       params.components.length > 0
         ? `${params.components.length}:${params.components[0].id}`
@@ -979,25 +1236,31 @@ export class VoxelViewportEngine {
     this.lastEntitySignature = entitySignature;
 
     const modeChanged = this.workspaceMode !== params.workspaceMode;
+    const geometryVisChanged =
+      this.showGeometry !== (params.showGeometry ?? true);
     this.workspaceMode = params.workspaceMode;
     this.components = params.components;
+    if (params.groups) this.groups = params.groups;
     this.poseRotations = params.poseRotations;
     this.selectedComponentId = params.selectedComponentId;
     this.isolatedComponentId = params.isolatedComponentId;
     this.anchors = params.anchors;
     this.selectedAnchorId = params.selectedAnchorId;
     this.showSkeletonGuide = params.showSkeletonGuide ?? true;
+    this.showGeometry = params.showGeometry ?? true;
     this.showJoints = params.showJoints;
     this.showGuides = params.showGuides;
     this.showConnectionPoints = params.showConnectionPoints;
+    this.showBindingLinks = params.showBindingLinks ?? false;
     this.gizmoMode = params.gizmoMode;
 
-    if (isolationChanged || visibilityChanged) {
+    if (isolationChanged || visibilityChanged || groupBindingChanged) {
       this.syncSceneData({
         blocks: this.blockMap,
         materials: this.materials,
         hiddenGroups: this.hiddenGroups,
         hiddenLayers: this.hiddenLayers,
+        groups: this.groups,
       });
       this.syncTransformGizmo();
       if (entityJustActivated) {
@@ -1006,9 +1269,14 @@ export class VoxelViewportEngine {
       return;
     }
 
-    if (modeChanged || this.isArticulatedRenderActive()) {
+    if (modeChanged || geometryVisChanged || this.isArticulatedRenderActive()) {
       this.rebuildArticulatedHierarchy();
+    } else {
+      const articulated = this.isArticulatedRenderActive();
+      this.modelRoot.visible = this.showGeometry && !articulated;
+      this.articulatedRoot.visible = this.showGeometry && articulated;
     }
+    this.selectionGroup.visible = this.showGeometry;
     this.rebuildSkeletonVisuals();
     this.updateActivePartHighlight();
     this.updateOverlays();
@@ -1071,8 +1339,8 @@ export class VoxelViewportEngine {
 
   private rebuildArticulatedHierarchy() {
     const articulated = this.isArticulatedRenderActive();
-    this.modelRoot.visible = !articulated;
-    this.articulatedRoot.visible = articulated;
+    this.modelRoot.visible = this.showGeometry && !articulated;
+    this.articulatedRoot.visible = this.showGeometry && articulated;
 
     if (!articulated) {
       this.clearGroupDisposing(this.articulatedRoot);
@@ -1086,7 +1354,11 @@ export class VoxelViewportEngine {
     this.articulatedMeshes = [];
 
     const effectiveHidden = this.computeEffectiveHiddenGroups();
-    const { byGroup, unassigned } = partitionBlocksByGroup(this.blockMap);
+    const { byComponentId, unassigned } = partitionBlocksByJointComponent(
+      this.blockMap,
+      this.components,
+      this.groups,
+    );
     const ordered = orderComponentsTopologically(this.components);
     const byId = new Map(this.components.map((c) => [c.id, c]));
 
@@ -1113,15 +1385,24 @@ export class VoxelViewportEngine {
       );
       pivotNode.scale.set(comp.localScale.x, comp.localScale.y, comp.localScale.z);
 
-      const gBlocks = byGroup.get(comp.groupId);
-      if (gBlocks && gBlocks.size > 0 && comp.visible && !effectiveHidden.has(comp.groupId)) {
+      const rawBlocks = byComponentId.get(comp.id);
+      const visibleCompBlocks = new Map<string, VoxelBlock>();
+      if (rawBlocks && comp.visible) {
+        for (const [bid, blk] of rawBlocks.entries()) {
+          if (this.isBlockVisible(blk, effectiveHidden)) {
+            visibleCompBlocks.set(bid, blk);
+          }
+        }
+      }
+
+      if (visibleCompBlocks.size > 0 && comp.visible) {
         const occ = new SpatialOccupancyIndex(
-          gBlocks,
+          visibleCompBlocks,
           this.materials,
           undefined,
           this.hiddenLayers,
         );
-        const chunks = groupBlocksByChunk(gBlocks, undefined, this.hiddenLayers);
+        const chunks = groupBlocksByChunk(visibleCompBlocks, undefined, this.hiddenLayers);
         for (const [ck, cBlocks] of chunks.entries()) {
           const built = buildChunkGeometryBuffers(ck, cBlocks, occ, this.materials);
           for (const batch of built.batches) {
@@ -1153,6 +1434,30 @@ export class VoxelViewportEngine {
             this.articulatedMeshes.push(mesh);
           }
         }
+
+        // Also render free-transformed blocks bound to this component around its pivot
+        for (const blk of visibleCompBlocks.values()) {
+          if (!hasBlockTransform(blk)) continue;
+          const geo = buildTransformedBlockGeometry(blk);
+          const matDef =
+            this.materials.find((m) => m.id === blk.materialId) ?? this.materials[0];
+          const threeMat = this.getOrUpdateThreeMaterial(matDef);
+          const mesh = new THREE.Mesh(geo, threeMat);
+          mesh.castShadow = !this.isSoftwareGl && matDef.opacity >= 0.999;
+          mesh.receiveShadow = !this.isSoftwareGl;
+          mesh.userData.componentId = comp.id;
+          if (matDef.opacity < 0.999) mesh.renderOrder = 5;
+          const center = getBlockWorldCenter(blk);
+          mesh.position.set(
+            center.x - comp.pivot.x,
+            center.y - comp.pivot.y,
+            center.z - comp.pivot.z,
+          );
+          mesh.quaternion.copy(getBlockQuaternion(blk));
+          mesh.scale.copy(getBlockScaleVector(blk));
+          pivotNode.add(mesh);
+          this.articulatedMeshes.push(mesh);
+        }
       }
 
       const parentNode =
@@ -1163,9 +1468,23 @@ export class VoxelViewportEngine {
       this.componentPivotNodes.set(comp.id, pivotNode);
     }
 
-    if (unassigned.size > 0 && !this.isolatedComponentId) {
-      const occ = new SpatialOccupancyIndex(unassigned, this.materials, undefined, this.hiddenLayers);
-      const chunks = groupBlocksByChunk(unassigned, undefined, this.hiddenLayers);
+    const visibleUnassigned = new Map<string, VoxelBlock>();
+    if (!this.isolatedComponentId) {
+      for (const [bid, blk] of unassigned.entries()) {
+        if (this.isBlockVisible(blk, effectiveHidden)) {
+          visibleUnassigned.set(bid, blk);
+        }
+      }
+    }
+
+    if (visibleUnassigned.size > 0 && !this.isolatedComponentId) {
+      const occ = new SpatialOccupancyIndex(
+        visibleUnassigned,
+        this.materials,
+        undefined,
+        this.hiddenLayers,
+      );
+      const chunks = groupBlocksByChunk(visibleUnassigned, undefined, this.hiddenLayers);
       for (const [ck, cBlocks] of chunks.entries()) {
         const built = buildChunkGeometryBuffers(ck, cBlocks, occ, this.materials);
         for (const batch of built.batches) {
@@ -1182,6 +1501,18 @@ export class VoxelViewportEngine {
           this.articulatedRoot.add(mesh);
           this.articulatedMeshes.push(mesh);
         }
+      }
+      for (const blk of visibleUnassigned.values()) {
+        if (!hasBlockTransform(blk)) continue;
+        const geo = buildTransformedBlockGeometry(blk);
+        const matDef =
+          this.materials.find((m) => m.id === blk.materialId) ?? this.materials[0];
+        const mesh = new THREE.Mesh(geo, this.getOrUpdateThreeMaterial(matDef));
+        mesh.position.copy(getBlockWorldCenter(blk));
+        mesh.quaternion.copy(getBlockQuaternion(blk));
+        mesh.scale.copy(getBlockScaleVector(blk));
+        this.articulatedRoot.add(mesh);
+        this.articulatedMeshes.push(mesh);
       }
     }
   }
@@ -1214,12 +1545,14 @@ export class VoxelViewportEngine {
 
   private updateActivePartHighlight() {
     this.clearGroupDisposing(this.activePartHighlightGroup);
-    if (!this.selectedComponentId || this.components.length === 0) return;
+    if (!this.showGeometry || !this.selectedComponentId || this.components.length === 0) return;
 
     const comp = this.components.find((c) => c.id === this.selectedComponentId);
     if (!comp || !comp.visible) return;
     const effectiveHidden = this.computeEffectiveHiddenGroups();
-    if (effectiveHidden.has(comp.groupId)) return;
+    const compById = new Map(this.components.map((c) => [c.id, c]));
+    const compByGrp = new Map(this.components.map((c) => [c.groupId, c]));
+    const grpById = new Map(this.groups.map((g) => [g.id, g]));
 
     let minX = Infinity;
     let minY = Infinity;
@@ -1229,14 +1562,23 @@ export class VoxelViewportEngine {
     let maxZ = -Infinity;
 
     for (const blk of this.blockMap.values()) {
-      if (blk.groupId !== comp.groupId) continue;
-      if (blk.layerId && this.hiddenLayers.has(blk.layerId)) continue;
-      minX = Math.min(minX, blk.x);
-      minY = Math.min(minY, blk.y);
-      minZ = Math.min(minZ, blk.z);
-      maxX = Math.max(maxX, blk.x + blk.w);
-      maxY = Math.max(maxY, blk.y + blk.h);
-      maxZ = Math.max(maxZ, blk.z + blk.d);
+      if (!this.isBlockVisible(blk, effectiveHidden)) continue;
+      const boundId = resolveBlockBinding(
+        blk,
+        this.components,
+        this.groups,
+        compById,
+        compByGrp,
+        grpById,
+      ).primaryComponentId;
+      if (boundId !== comp.id) continue;
+      const aabb = getBlockWorldAABB(blk);
+      minX = Math.min(minX, aabb.min.x);
+      minY = Math.min(minY, aabb.min.y);
+      minZ = Math.min(minZ, aabb.min.z);
+      maxX = Math.max(maxX, aabb.max.x);
+      maxY = Math.max(maxY, aabb.max.y);
+      maxZ = Math.max(maxZ, aabb.max.z);
     }
 
     // Only outline actual sculpted blocks so empty limbs keep the ultra-clean thin skeleton look
@@ -1292,6 +1634,7 @@ export class VoxelViewportEngine {
     this.clearGroupDisposing(this.jointOverlayGroup);
     this.clearGroupDisposing(this.guideOverlayGroup);
     this.clearGroupDisposing(this.anchorOverlayGroup);
+    this.clearGroupDisposing(this.bindingOverlayGroup);
     this.jointPickTargets = [];
     this.guidePickTargets = [];
     this.anchorPickTargets = [];
@@ -1299,7 +1642,11 @@ export class VoxelViewportEngine {
     const poseToUse = this.isArticulatedRenderActive() ? this.poseRotations : {};
     const transforms = computeHierarchyWorldTransforms(this.components, poseToUse);
     const byId = new Map(this.components.map((c) => [c.id, c]));
-    const { byGroup } = partitionBlocksByGroup(this.blockMap);
+    const { byComponentId } = partitionBlocksByJointComponent(
+      this.blockMap,
+      this.components,
+      this.groups,
+    );
 
     // 1. Guide bounding volumes (only in pivot/assembly when guide skeleton is shown)
     if (
@@ -1314,7 +1661,7 @@ export class VoxelViewportEngine {
         const hasSkeletonMesh = this.skeletonPickTargets.some(
           (m) => m.userData.componentId === comp.id,
         );
-        const hasBlocks = (byGroup.get(comp.groupId)?.size ?? 0) > 0;
+        const hasBlocks = (byComponentId.get(comp.id)?.size ?? 0) > 0;
         const isSelected = comp.id === this.selectedComponentId;
         if ((hasSkeletonMesh || hasBlocks) && (this.workspaceMode === 'sculpt' || !isSelected)) {
           continue;
@@ -1372,12 +1719,11 @@ export class VoxelViewportEngine {
       }
     }
 
-    // 2. Technical joint axis lines & gizmo spheres (in pivot/assembly/rig_test when guide skeleton is shown)
+    // 2. Technical joint axis lines & gizmo spheres (independent from skeleton guide limbs!)
     const showTechnicalJointLines =
-      this.showSkeletonGuide &&
       this.components.length > 0 &&
       this.showJoints &&
-      this.workspaceMode !== 'sculpt';
+      (this.workspaceMode !== 'sculpt' || this.showBindingLinks);
 
     if (showTechnicalJointLines) {
       const bonePts: number[] = [];
@@ -1468,10 +1814,258 @@ export class VoxelViewportEngine {
         this.anchorPickTargets.push(diamond);
       }
     }
+
+    // 4. Anatomical binding visualization links (geometry/groups <-> joints + unbound warnings)
+    if (this.components.length > 0 && this.showBindingLinks) {
+      const effectiveHidden = this.computeEffectiveHiddenGroups();
+      const compByGrp = new Map(this.components.map((c) => [c.groupId, c]));
+      const grpById = new Map(this.groups.map((g) => [g.id, g]));
+      const articulated = this.isArticulatedRenderActive();
+
+      const activeLinkPts: number[] = [];
+      const passiveLinkPts: number[] = [];
+      const directLinkPts: number[] = [];
+      const secondaryLinkPts: number[] = [];
+
+      const bucketSums = new Map<
+        string,
+        {
+          compId: string;
+          secondaryId: string | null;
+          isDirect: boolean;
+          sumX: number;
+          sumY: number;
+          sumZ: number;
+          count: number;
+        }
+      >();
+
+      for (const blk of this.blockMap.values()) {
+        if (!this.isBlockVisible(blk, effectiveHidden)) continue;
+        const resolved = resolveBlockBinding(
+          blk,
+          this.components,
+          this.groups,
+          byId,
+          compByGrp,
+          grpById,
+        );
+        const centerLocal = getBlockWorldCenter(blk);
+
+        if (!resolved.primaryComponentId) {
+          // Highlight unbound block cleanly
+          const aabb = getBlockWorldAABB(blk);
+          const boxGeo = new THREE.BoxGeometry(
+            Math.max(0.25, aabb.max.x - aabb.min.x) + 0.08,
+            Math.max(0.25, aabb.max.y - aabb.min.y) + 0.08,
+            Math.max(0.25, aabb.max.z - aabb.min.z) + 0.08,
+          );
+          const wire = new THREE.LineSegments(
+            new THREE.EdgesGeometry(boxGeo),
+            new THREE.LineBasicMaterial({
+              color: 0xf43f5e,
+              transparent: true,
+              opacity: 0.85,
+              depthTest: false,
+            }),
+          );
+          boxGeo.dispose();
+          wire.position.set(
+            (aabb.min.x + aabb.max.x) / 2,
+            (aabb.min.y + aabb.max.y) / 2,
+            (aabb.min.z + aabb.max.z) / 2,
+          );
+          wire.renderOrder = 33;
+          wire.raycast = () => {};
+          this.bindingOverlayGroup.add(wire);
+          continue;
+        }
+
+        const targetComp = byId.get(resolved.primaryComponentId);
+        if (!targetComp) continue;
+
+        let worldPt: Vector3Tuple = { x: centerLocal.x, y: centerLocal.y, z: centerLocal.z };
+        if (articulated) {
+          const wt = transforms.get(targetComp.id);
+          if (wt) {
+            worldPt = transformModelPointWithComponent(worldPt, targetComp, wt);
+          }
+        }
+
+        const bucketKey = `${resolved.primaryComponentId}|${
+          resolved.source === 'block' ? `blk_${blk.id}` : blk.groupId ?? 'none'
+        }|${resolved.secondaryComponentId ?? ''}`;
+
+        let entry = bucketSums.get(bucketKey);
+        if (!entry) {
+          entry = {
+            compId: resolved.primaryComponentId,
+            secondaryId: resolved.secondaryComponentId,
+            isDirect: resolved.source === 'block',
+            sumX: 0,
+            sumY: 0,
+            sumZ: 0,
+            count: 0,
+          };
+          bucketSums.set(bucketKey, entry);
+        }
+        entry.sumX += worldPt.x;
+        entry.sumY += worldPt.y;
+        entry.sumZ += worldPt.z;
+        entry.count += 1;
+      }
+
+      for (const entry of bucketSums.values()) {
+        if (entry.count === 0) continue;
+        const comp = byId.get(entry.compId);
+        if (!comp) continue;
+        const wt = transforms.get(comp.id);
+        const jPos = wt ? wt.worldPosition : comp.pivot;
+
+        const cx = entry.sumX / entry.count;
+        const cy = entry.sumY / entry.count;
+        const cz = entry.sumZ / entry.count;
+
+        const isSelectedComp = comp.id === this.selectedComponentId;
+        if (entry.isDirect) {
+          directLinkPts.push(cx, cy, cz, jPos.x, jPos.y, jPos.z);
+        } else if (isSelectedComp) {
+          activeLinkPts.push(cx, cy, cz, jPos.x, jPos.y, jPos.z);
+        } else {
+          passiveLinkPts.push(cx, cy, cz, jPos.x, jPos.y, jPos.z);
+        }
+
+        if (entry.secondaryId) {
+          const secComp = byId.get(entry.secondaryId);
+          if (secComp) {
+            const secWt = transforms.get(secComp.id);
+            const secPos = secWt ? secWt.worldPosition : secComp.pivot;
+            secondaryLinkPts.push(cx, cy, cz, secPos.x, secPos.y, secPos.z);
+          }
+        }
+
+        const dot = new THREE.Mesh(
+          new THREE.SphereGeometry(isSelectedComp ? 0.16 : 0.11, 8, 8),
+          new THREE.MeshBasicMaterial({
+            color: entry.isDirect ? 0xa78bfa : isSelectedComp ? 0xfbbf24 : 0x2dd4bf,
+            depthTest: false,
+          }),
+        );
+        dot.position.set(cx, cy, cz);
+        dot.renderOrder = 34;
+        dot.raycast = () => {};
+        this.bindingOverlayGroup.add(dot);
+      }
+
+      const addLineBatch = (pts: number[], color: number, opacity: number) => {
+        if (pts.length === 0) return;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+        const lines = new THREE.LineSegments(
+          geo,
+          new THREE.LineBasicMaterial({
+            color,
+            transparent: true,
+            opacity,
+            depthTest: false,
+          }),
+        );
+        lines.renderOrder = 33;
+        lines.raycast = () => {};
+        this.bindingOverlayGroup.add(lines);
+      };
+
+      addLineBatch(passiveLinkPts, 0x2dd4bf, 0.7);
+      addLineBatch(activeLinkPts, 0xfbbf24, 0.95);
+      addLineBatch(directLinkPts, 0xa78bfa, 0.92);
+      addLineBatch(secondaryLinkPts, 0xf472b6, 0.72);
+    }
+  }
+
+  private getSelectedEditableBlocks(): VoxelBlock[] {
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    const list: VoxelBlock[] = [];
+    for (const id of this.selectedIds) {
+      const b = this.blockMap.get(id);
+      if (!b) continue;
+      if (!this.isBlockVisible(b, effectiveHidden)) continue;
+      if (this.isBlockLocked(b)) continue;
+      list.push(b);
+    }
+    return list;
+  }
+
+  private getSelectedVisibleBlocks(): VoxelBlock[] {
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    const list: VoxelBlock[] = [];
+    for (const id of this.selectedIds) {
+      const b = this.blockMap.get(id);
+      if (!b) continue;
+      if (!this.isBlockVisible(b, effectiveHidden)) continue;
+      list.push(b);
+    }
+    return list;
   }
 
   private syncTransformGizmo() {
+    if (this.transformControls.dragging) return;
+
     const helper = this.transformControls.getHelper();
+
+    if (this.workspaceMode === 'sculpt') {
+      const selectedBlocks = this.getSelectedEditableBlocks();
+      const visibleSelected = selectedBlocks.length > 0 ? selectedBlocks : this.getSelectedVisibleBlocks();
+      const shouldShow =
+        this.activeTool === 'select' &&
+        selectedBlocks.length > 0 &&
+        visibleSelected.length > 0;
+
+      if (!shouldShow) {
+        this.transformControls.detach();
+        helper.visible = false;
+        this.updateCustomPivotVisibility();
+        return;
+      }
+
+      const pivot = resolveTransformPivot({
+        selectedBlocks,
+        pivotMode: this.pivotMode,
+        cursor3d: this.cursor3d,
+        customPivot: this.customPivot,
+      });
+
+      this.gizmoProxy.position.set(pivot.x, pivot.y, pivot.z);
+      if (this.transformSpace === 'local' || this.blockGizmoMode === 'scale') {
+        if (this.transformSpace === 'local') {
+          this.gizmoProxy.quaternion.copy(getBlockQuaternion(selectedBlocks[0]));
+        } else {
+          this.gizmoProxy.quaternion.identity();
+        }
+      } else {
+        this.gizmoProxy.quaternion.identity();
+      }
+      this.gizmoProxy.scale.set(1, 1, 1);
+
+      this.transformControls.mode = this.blockGizmoMode;
+      this.transformControls.space = this.transformSpace;
+      this.transformControls.translationSnap = this.snapSettings.positionEnabled
+        ? Math.max(0.01, this.snapSettings.positionStep)
+        : null;
+      this.transformControls.rotationSnap = this.snapSettings.rotationEnabled
+        ? THREE.MathUtils.degToRad(Math.max(0.1, this.snapSettings.rotationStepDeg))
+        : null;
+      this.transformControls.scaleSnap = this.snapSettings.scaleEnabled
+        ? Math.max(0.01, this.snapSettings.scaleStep)
+        : null;
+      this.transformControls.showX = true;
+      this.transformControls.showY = true;
+      this.transformControls.showZ = true;
+      this.transformControls.attach(this.gizmoProxy);
+      helper.visible = true;
+      this.updateCustomPivotVisibility();
+      return;
+    }
+
     const showInMode =
       this.workspaceMode === 'pivot' ||
       this.workspaceMode === 'assembly' ||
@@ -1503,11 +2097,13 @@ export class VoxelViewportEngine {
         'YXZ',
       );
       this.gizmoProxy.rotation.copy(_scratchGizmoEuler);
+      this.gizmoProxy.scale.set(1, 1, 1);
       this.transformControls.mode = this.gizmoMode;
       this.transformControls.space = 'world';
       this.transformControls.translationSnap = this.gizmoMode === 'translate' ? 0.5 : null;
       this.transformControls.rotationSnap =
         this.gizmoMode === 'rotate' ? THREE.MathUtils.degToRad(5) : null;
+      this.transformControls.scaleSnap = null;
       this.transformControls.showX = true;
       this.transformControls.showY = true;
       this.transformControls.showZ = true;
@@ -1525,6 +2121,9 @@ export class VoxelViewportEngine {
       helper.visible = false;
       return;
     }
+
+    this.gizmoProxy.scale.set(1, 1, 1);
+    this.transformControls.scaleSnap = null;
 
     if (this.workspaceMode === 'pivot') {
       this.gizmoProxy.position.set(comp.pivot.x, comp.pivot.y, comp.pivot.z);
@@ -1555,6 +2154,7 @@ export class VoxelViewportEngine {
       this.transformControls.mode = 'translate';
       this.transformControls.space = 'world';
       this.transformControls.translationSnap = 0.5;
+      this.transformControls.rotationSnap = null;
       this.transformControls.showX = true;
       this.transformControls.showY = true;
       this.transformControls.showZ = true;
@@ -1590,6 +2190,62 @@ export class VoxelViewportEngine {
 
   private captureGizmoDragStart() {
     this.gizmoDragStartPos.copy(this.gizmoProxy.position);
+    this.dragStartProxyQuat.copy(this.gizmoProxy.quaternion);
+    this.dragStartProxyScale.copy(this.gizmoProxy.scale);
+
+    if (this.workspaceMode === 'sculpt') {
+      const editable = this.getSelectedEditableBlocks();
+      if (editable.length === 0) return;
+
+      this.dragActiveForBlocks = true;
+      this.dragEscCancelled = false;
+      this.dragInitialBlocks = editable.map((b) => ({
+        ...b,
+        transform: b.transform
+          ? {
+              position: { ...b.transform.position },
+              rotation: { ...b.transform.rotation },
+              scale: { ...b.transform.scale },
+            }
+          : undefined,
+      }));
+      this.dragCurrentBlocks = null;
+      this.dragPivot = {
+        x: this.gizmoProxy.position.x,
+        y: this.gizmoProxy.position.y,
+        z: this.gizmoProxy.position.z,
+      };
+      this.dragGizmoQuat.copy(this.gizmoProxy.quaternion);
+
+      // Promote any chunk-baked dragged block into transformedMeshes once for 60fps drag
+      const draggedIdSet = new Set(editable.map((b) => b.id));
+      const needsChunkSplit = editable.some((b) => !this.transformedMeshes.has(b.id));
+      if (needsChunkSplit) {
+        const chunkSource = cloneBlockMap(this.blockMap);
+        for (const id of draggedIdSet) {
+          chunkSource.delete(id);
+        }
+        const effectiveHidden = this.computeEffectiveHiddenGroups();
+        this.rebuildChunksForMap(
+          chunkSource,
+          this.materials,
+          effectiveHidden,
+          this.hiddenLayers,
+          this.prevHiddenKey,
+          false,
+        );
+        this.rebuildTransformedMeshes(
+          this.blockMap,
+          this.materials,
+          effectiveHidden,
+          draggedIdSet,
+        );
+        this.refreshRaycastTargets();
+      }
+      return;
+    }
+
+    this.dragActiveForBlocks = false;
     if (this.selectedComponentId) {
       const comp = this.components.find((c) => c.id === this.selectedComponentId);
       if (comp) {
@@ -1599,7 +2255,242 @@ export class VoxelViewportEngine {
     }
   }
 
+  private updateRotationArcVisual(
+    pivot: Vector3Tuple,
+    axis: THREE.Vector3,
+    angleRad: number,
+  ) {
+    this.clearGroupDisposing(this.rotationArcGroup);
+    if (Math.abs(angleRad) < 0.005 || axis.lengthSq() < 0.0001) return;
+
+    const radius = 1.6;
+    const segments = Math.max(8, Math.min(64, Math.ceil((Math.abs(angleRad) / (Math.PI * 2)) * 64)));
+    const normAxis = axis.clone().normalize();
+    const ref = Math.abs(normAxis.y) < 0.9
+      ? new THREE.Vector3(0, 1, 0)
+      : new THREE.Vector3(1, 0, 0);
+    const tangent = new THREE.Vector3().crossVectors(ref, normAxis).normalize();
+    const bitangent = new THREE.Vector3().crossVectors(normAxis, tangent).normalize();
+
+    const arcPts: THREE.Vector3[] = [];
+    const fillVerts: number[] = [];
+    const origin = new THREE.Vector3(pivot.x, pivot.y, pivot.z);
+
+    for (let i = 0; i <= segments; i++) {
+      const t = (i / segments) * angleRad;
+      const cos = Math.cos(t);
+      const sin = Math.sin(t);
+      const pt = origin
+        .clone()
+        .addScaledVector(tangent, cos * radius)
+        .addScaledVector(bitangent, sin * radius);
+      arcPts.push(pt);
+    }
+
+    for (let i = 0; i < segments; i++) {
+      const a = arcPts[i];
+      const b = arcPts[i + 1];
+      fillVerts.push(origin.x, origin.y, origin.z, a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+
+    const sectorGeo = new THREE.BufferGeometry();
+    sectorGeo.setAttribute('position', new THREE.Float32BufferAttribute(fillVerts, 3));
+    const sectorMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthTest: false,
+    });
+    const sectorMesh = new THREE.Mesh(sectorGeo, sectorMat);
+    sectorMesh.renderOrder = 29;
+    sectorMesh.raycast = () => {};
+
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([origin, ...arcPts, origin]);
+    const lineMat = new THREE.LineBasicMaterial({
+      color: 0xfde68a,
+      transparent: true,
+      opacity: 0.95,
+      depthTest: false,
+    });
+    const line = new THREE.Line(lineGeo, lineMat);
+    line.renderOrder = 30;
+    line.raycast = () => {};
+
+    this.rotationArcGroup.add(sectorMesh, line);
+  }
+
+  private clearRotationArcVisual() {
+    this.clearGroupDisposing(this.rotationArcGroup);
+  }
+
+  private finishGizmoDrag() {
+    this.clearRotationArcVisual();
+    this.callbacks.onBlockGizmoPreview?.(null);
+
+    if (!this.dragActiveForBlocks) return;
+    this.dragActiveForBlocks = false;
+
+    if (this.dragEscCancelled) {
+      this.dragEscCancelled = false;
+      this.dragCurrentBlocks = null;
+      this.syncSceneData({
+        blocks: this.blockMap,
+        materials: this.materials,
+        hiddenGroups: this.hiddenGroups,
+        hiddenLayers: this.hiddenLayers,
+      });
+      return;
+    }
+
+    const committed = this.dragCurrentBlocks;
+    this.dragCurrentBlocks = null;
+    if (committed && committed.length > 0) {
+      const nextMap = cloneBlockMap(this.blockMap);
+      for (const blk of committed) {
+        nextMap.set(blk.id, blk);
+      }
+      this.blockMap = nextMap;
+      this.callbacks.onCommitBlockTransforms?.(committed);
+    } else {
+      // Restore chunks if drag started & ended with zero delta
+      this.syncSceneData({
+        blocks: this.blockMap,
+        materials: this.materials,
+        hiddenGroups: this.hiddenGroups,
+        hiddenLayers: this.hiddenLayers,
+      });
+    }
+    this.syncTransformGizmo();
+  }
+
+  public cancelActiveGizmoDrag(): boolean {
+    if (!this.transformControls.dragging || !this.dragActiveForBlocks) {
+      return false;
+    }
+    this.dragEscCancelled = true;
+    this.dragCurrentBlocks = null;
+    this.clearRotationArcVisual();
+    this.callbacks.onBlockGizmoPreview?.(null);
+
+    this.gizmoProxy.position.copy(this.gizmoDragStartPos);
+    this.gizmoProxy.quaternion.copy(this.dragStartProxyQuat);
+    this.gizmoProxy.scale.copy(this.dragStartProxyScale);
+
+    this.transformControls.detach();
+    this.controls.enabled = true;
+    this.dragActiveForBlocks = false;
+
+    this.syncSceneData({
+      blocks: this.blockMap,
+      materials: this.materials,
+      hiddenGroups: this.hiddenGroups,
+      hiddenLayers: this.hiddenLayers,
+    });
+    return true;
+  }
+
   private handleGizmoObjectChange() {
+    if (this.workspaceMode === 'sculpt') {
+      if (!this.dragActiveForBlocks || this.dragInitialBlocks.length === 0 || this.dragEscCancelled) {
+        return;
+      }
+
+      let nextBlocks: VoxelBlock[] = this.dragInitialBlocks;
+      let deltaAngleDeg = 0;
+
+      if (this.blockGizmoMode === 'translate') {
+        const delta = this.gizmoProxy.position.clone().sub(this.gizmoDragStartPos);
+        nextBlocks = applyTranslationDeltaToBlocks(this.dragInitialBlocks, {
+          x: delta.x,
+          y: delta.y,
+          z: delta.z,
+        });
+      } else if (this.blockGizmoMode === 'rotate') {
+        const invStart = this.dragStartProxyQuat.clone().invert();
+        const deltaQuat = this.gizmoProxy.quaternion.clone().multiply(invStart).normalize();
+        const wClamped = Math.min(1, Math.max(-1, deltaQuat.w));
+        let angleRad = 2 * Math.acos(wClamped);
+        if (angleRad > Math.PI) angleRad -= Math.PI * 2;
+        const sinHalf = Math.sqrt(Math.max(0, 1 - wClamped * wClamped));
+        const rotAxis =
+          sinHalf > 1e-5
+            ? new THREE.Vector3(deltaQuat.x / sinHalf, deltaQuat.y / sinHalf, deltaQuat.z / sinHalf)
+            : new THREE.Vector3(0, 1, 0);
+        deltaAngleDeg = THREE.MathUtils.radToDeg(angleRad);
+        this.updateRotationArcVisual(this.dragPivot, rotAxis, angleRad);
+        nextBlocks = applyRotationDeltaAroundPivot(
+          this.dragInitialBlocks,
+          this.dragPivot,
+          deltaQuat,
+        );
+      } else if (this.blockGizmoMode === 'scale') {
+        let sx = sanitizeScaleValue(this.gizmoProxy.scale.x);
+        let sy = sanitizeScaleValue(this.gizmoProxy.scale.y);
+        let sz = sanitizeScaleValue(this.gizmoProxy.scale.z);
+
+        if (this.proportionalScale) {
+          const dx = Math.abs(sx - 1);
+          const dy = Math.abs(sy - 1);
+          const dz = Math.abs(sz - 1);
+          const uniform = dx >= dy && dx >= dz ? sx : dy >= dz ? sy : sz;
+          sx = sy = sz = sanitizeScaleValue(uniform);
+          this.gizmoProxy.scale.set(uniform, uniform, uniform);
+        }
+
+        nextBlocks = applyScaleDeltaAroundPivot(
+          this.dragInitialBlocks,
+          this.dragPivot,
+          this.dragGizmoQuat,
+          { x: sx, y: sy, z: sz },
+        );
+      }
+
+      this.dragCurrentBlocks = nextBlocks;
+
+      for (const blk of nextBlocks) {
+        const mesh = this.transformedMeshes.get(blk.id);
+        const center = getBlockWorldCenter(blk);
+        const quat = getBlockQuaternion(blk);
+        const scl = getBlockScaleVector(blk);
+        if (mesh) {
+          mesh.position.copy(center);
+          mesh.quaternion.copy(quat);
+          mesh.scale.copy(scl);
+        }
+        const selWrapper = this.selectionVisualWrappers.get(blk.id);
+        if (selWrapper) {
+          selWrapper.position.copy(center);
+          selWrapper.quaternion.copy(quat);
+          selWrapper.scale.set(
+            blk.w * scl.x + 0.04,
+            blk.h * scl.y + 0.04,
+            blk.d * scl.z + 0.04,
+          );
+        }
+      }
+
+      const primary = nextBlocks[0];
+      const t = getBlockTransformOrIdentity(primary);
+      this.callbacks.onBlockGizmoPreview?.({
+        mode: this.blockGizmoMode,
+        space: this.transformSpace,
+        pivotMode: this.pivotMode,
+        position: {
+          x: primary.x + t.position.x,
+          y: primary.y + t.position.y,
+          z: primary.z + t.position.z,
+        },
+        rotation: { ...t.rotation },
+        scale: { ...t.scale },
+        deltaAngleDeg,
+        count: nextBlocks.length,
+      });
+
+      this.requestRender();
+      return;
+    }
+
     const roundHalf = (n: number) => Math.round(n * 2) / 2;
 
     if (this.workspaceMode === 'pivot' && this.selectedAnchorId) {
@@ -1683,6 +2574,7 @@ export class VoxelViewportEngine {
   public setTool(tool: ToolId) {
     this.activeTool = tool;
     this.updateHoverVisuals();
+    this.syncTransformGizmo();
     this.requestRender();
   }
 
@@ -1714,7 +2606,53 @@ export class VoxelViewportEngine {
   public setSelectedIds(ids: string[]) {
     this.selectedIds = ids;
     this.updateSelectionVisual();
+    this.syncTransformGizmo();
     this.requestRender();
+  }
+
+  public setFreeTransformConfig(config: {
+    mode: TransformToolMode;
+    space: TransformSpace;
+    pivotMode: TransformPivotMode;
+    cursor3d: Vector3Tuple;
+    customPivot: Vector3Tuple;
+    proportionalScale: boolean;
+    snapSettings: TransformSnapSettings;
+    marqueeMode: boolean;
+  }) {
+    this.blockGizmoMode = config.mode;
+    this.transformSpace = config.space;
+    this.pivotMode = config.pivotMode;
+    this.cursor3d = { ...config.cursor3d };
+    this.customPivot = { ...config.customPivot };
+    this.proportionalScale = config.proportionalScale;
+    this.snapSettings = { ...config.snapSettings };
+    this.marqueeMode = config.marqueeMode;
+
+    this.cursor3dGroup.position.set(
+      this.cursor3d.x,
+      this.cursor3d.y,
+      this.cursor3d.z,
+    );
+    this.cursor3dGroup.visible =
+      this.workspaceMode === 'sculpt' && this.pivotMode === 'cursor_3d';
+    this.updateCustomPivotVisibility();
+    this.syncTransformGizmo();
+    this.requestRender();
+  }
+
+  private updateCustomPivotVisibility() {
+    if (this.workspaceMode !== 'sculpt') return;
+    if (this.pivotMode === 'custom_pivot' && this.selectedIds.length > 0) {
+      this.pivotMarkerGroup.position.set(
+        this.customPivot.x,
+        this.customPivot.y,
+        this.customPivot.z,
+      );
+      this.pivotMarkerGroup.visible = true;
+    } else if (this.workspaceMode === 'sculpt') {
+      this.pivotMarkerGroup.visible = false;
+    }
   }
 
   public setFov(fov: number) {
@@ -1787,12 +2725,13 @@ export class VoxelViewportEngine {
       for (const b of this.blockMap.values()) {
         if (b.groupId && effectiveHidden.has(b.groupId)) continue;
         if (b.layerId && this.hiddenLayers.has(b.layerId)) continue;
-        minX = Math.min(minX, b.x);
-        maxX = Math.max(maxX, b.x + b.w);
-        minY = Math.min(minY, b.y);
-        maxY = Math.max(maxY, b.y + b.h);
-        minZ = Math.min(minZ, b.z);
-        maxZ = Math.max(maxZ, b.z + b.d);
+        const aabb = getBlockWorldAABB(b);
+        minX = Math.min(minX, aabb.min.x);
+        maxX = Math.max(maxX, aabb.max.x);
+        minY = Math.min(minY, aabb.min.y);
+        maxY = Math.max(maxY, aabb.max.y);
+        minZ = Math.min(minZ, aabb.min.z);
+        maxZ = Math.max(maxZ, aabb.max.z);
       }
     }
 
@@ -1921,18 +2860,27 @@ export class VoxelViewportEngine {
     while (this.selectionGroup.children.length > 0) {
       this.selectionGroup.remove(this.selectionGroup.children[0]);
     }
-    if (this.isArticulatedRenderActive()) return;
+    this.selectionVisualWrappers.clear();
+    this.selectionGroup.visible = this.showGeometry;
+    if (this.isArticulatedRenderActive() || !this.showGeometry) return;
 
     const effectiveHidden = this.computeEffectiveHiddenGroups();
     for (const id of this.selectedIds) {
       const b = this.blockMap.get(id);
       if (!b) continue;
-      if (b.groupId && effectiveHidden.has(b.groupId)) continue;
-      if (b.layerId && this.hiddenLayers.has(b.layerId)) continue;
+      if (!this.isBlockVisible(b, effectiveHidden)) continue;
 
       const wrapper = new THREE.Group();
-      wrapper.position.set(b.x + b.w / 2, b.y + b.h / 2, b.z + b.d / 2);
-      wrapper.scale.set(b.w + 0.04, b.h + 0.04, b.d + 0.04);
+      const center = getBlockWorldCenter(b);
+      const quat = getBlockQuaternion(b);
+      const scl = getBlockScaleVector(b);
+      wrapper.position.copy(center);
+      wrapper.quaternion.copy(quat);
+      wrapper.scale.set(
+        b.w * scl.x + 0.04,
+        b.h * scl.y + 0.04,
+        b.d * scl.z + 0.04,
+      );
 
       const fill = new THREE.Mesh(this.selectionUnitGeo, this.selectionBoxMat);
       fill.raycast = () => {};
@@ -1944,6 +2892,7 @@ export class VoxelViewportEngine {
 
       wrapper.add(fill, edges);
       this.selectionGroup.add(wrapper);
+      this.selectionVisualWrappers.set(id, wrapper);
     }
   }
 
@@ -1958,7 +2907,21 @@ export class VoxelViewportEngine {
   ) {
     _scratchBoxCenter.set(x + w / 2, y + h / 2, z + d / 2);
     group.position.copy(_scratchBoxCenter);
+    group.quaternion.identity();
     group.scale.set(w + 0.02, h + 0.02, d + 0.02);
+  }
+
+  private positionBoxGroupForBlock(group: THREE.Group, block: VoxelBlock) {
+    const center = getBlockWorldCenter(block);
+    const quat = getBlockQuaternion(block);
+    const scl = getBlockScaleVector(block);
+    group.position.copy(center);
+    group.quaternion.copy(quat);
+    group.scale.set(
+      block.w * scl.x + 0.02,
+      block.h * scl.y + 0.02,
+      block.d * scl.z + 0.02,
+    );
   }
 
   private updateHoverVisuals() {
@@ -2085,15 +3048,7 @@ export class VoxelViewportEngine {
     this.hoverPrimaryEdgeMat.color.setHex(
       this.activeTool === 'erase' ? 0xfca5a5 : 0xffffff,
     );
-    this.positionBoxGroup(
-      this.hoverPrimaryGroup,
-      anchorBlock.x,
-      anchorBlock.y,
-      anchorBlock.z,
-      anchorBlock.w,
-      anchorBlock.h,
-      anchorBlock.d,
-    );
+    this.positionBoxGroupForBlock(this.hoverPrimaryGroup, anchorBlock);
     this.hoverPrimaryGroup.visible = true;
 
     const showsSymmetry =
@@ -2113,15 +3068,7 @@ export class VoxelViewportEngine {
       this.hoverMirrorEdgeMat.color.setHex(
         this.activeTool === 'erase' ? 0xfca5a5 : 0xfcd34d,
       );
-      this.positionBoxGroup(
-        this.hoverMirrorGroup,
-        counter.x,
-        counter.y,
-        counter.z,
-        counter.w,
-        counter.h,
-        counter.d,
-      );
+      this.positionBoxGroupForBlock(this.hoverMirrorGroup, counter);
       this.hoverMirrorGroup.visible = true;
     } else {
       this.hoverMirrorGroup.visible = false;
@@ -2138,7 +3085,7 @@ export class VoxelViewportEngine {
     this.raycaster.setFromCamera(_rayMouse, this.activeCamera);
 
     const voxelHits =
-      this.raycastTargets.length > 0 && this.occupancyIndex
+      this.showGeometry && this.raycastTargets.length > 0 && this.occupancyIndex
         ? this.raycaster.intersectObjects(this.raycastTargets, false)
         : [];
     const skeletonHits =
@@ -2153,24 +3100,55 @@ export class VoxelViewportEngine {
       firstVoxel !== null &&
       (firstSkel === null || isColliderHit || firstVoxel.distance <= firstSkel.distance + 0.05);
 
-    if (useVoxel && firstVoxel?.face && this.occupancyIndex) {
-      const nx = Math.round(firstVoxel.face.normal.x);
-      const ny = Math.round(firstVoxel.face.normal.y);
-      const nz = Math.round(firstVoxel.face.normal.z);
+    if (useVoxel && firstVoxel?.face) {
+      const directBlockId = firstVoxel.object.userData.blockId as string | undefined;
+      if (directBlockId) {
+        _scratchNormalMat.getNormalMatrix(firstVoxel.object.matrixWorld);
+        _scratchNormal
+          .copy(firstVoxel.face.normal)
+          .applyMatrix3(_scratchNormalMat)
+          .normalize();
+        const ax = Math.abs(_scratchNormal.x);
+        const ay = Math.abs(_scratchNormal.y);
+        const az = Math.abs(_scratchNormal.z);
+        let nx = 0;
+        let ny = 0;
+        let nz = 0;
+        if (ax >= ay && ax >= az) nx = _scratchNormal.x >= 0 ? 1 : -1;
+        else if (ay >= ax && ay >= az) ny = _scratchNormal.y >= 0 ? 1 : -1;
+        else nz = _scratchNormal.z >= 0 ? 1 : -1;
 
-      const cx = Math.floor(firstVoxel.point.x - nx * 0.05);
-      const cy = Math.floor(firstVoxel.point.y - ny * 0.05);
-      const cz = Math.floor(firstVoxel.point.z - nz * 0.05);
-
-      const occ = this.occupancyIndex.get(cx, cy, cz);
-      if (occ) {
+        const cx = Math.floor(firstVoxel.point.x - nx * 0.05);
+        const cy = Math.floor(firstVoxel.point.y - ny * 0.05);
+        const cz = Math.floor(firstVoxel.point.z - nz * 0.05);
         return {
-          blockId: occ.blockId,
+          blockId: directBlockId,
           hitCell: { x: cx, y: cy, z: cz },
           faceNormal: { x: nx, y: ny, z: nz },
           isGround: false,
           isSkeletonSurface: false,
         };
+      }
+
+      if (this.occupancyIndex) {
+        const nx = Math.round(firstVoxel.face.normal.x);
+        const ny = Math.round(firstVoxel.face.normal.y);
+        const nz = Math.round(firstVoxel.face.normal.z);
+
+        const cx = Math.floor(firstVoxel.point.x - nx * 0.05);
+        const cy = Math.floor(firstVoxel.point.y - ny * 0.05);
+        const cz = Math.floor(firstVoxel.point.z - nz * 0.05);
+
+        const occ = this.occupancyIndex.get(cx, cy, cz);
+        if (occ) {
+          return {
+            blockId: occ.blockId,
+            hitCell: { x: cx, y: cy, z: cz },
+            faceNormal: { x: nx, y: ny, z: nz },
+            isGround: false,
+            isSkeletonSurface: false,
+          };
+        }
       }
     }
 
@@ -2238,8 +3216,10 @@ export class VoxelViewportEngine {
   private pickEntityPartFromBlockId(blockId: string | null): boolean {
     if (!blockId || this.components.length === 0) return false;
     const block = this.blockMap.get(blockId);
-    if (!block?.groupId) return false;
-    const comp = this.components.find((c) => c.groupId === block.groupId);
+    if (!block) return false;
+    const resolvedId = resolveBlockJointComponentId(block, this.components, this.groups);
+    if (!resolvedId) return false;
+    const comp = this.components.find((c) => c.id === resolvedId);
     if (!comp || !comp.visible) return false;
     this.callbacks.onSelectComponent?.(comp.id);
     return true;
@@ -2265,7 +3245,7 @@ export class VoxelViewportEngine {
     }
 
     // 2. In rig_test / assembly, clicking a visible voxel mesh or skeleton segment selects that component
-    if (this.isArticulatedRenderActive() && this.articulatedMeshes.length > 0) {
+    if (this.showGeometry && this.isArticulatedRenderActive() && this.articulatedMeshes.length > 0) {
       const hits = this.raycaster.intersectObjects(this.articulatedMeshes, false);
       if (hits.length > 0) {
         const componentId = hits[0].object.userData.componentId as string | undefined;
@@ -2292,8 +3272,8 @@ export class VoxelViewportEngine {
       }
     }
 
-    // 3. Joint pivot spheres (when enabled)
-    if (this.showSkeletonGuide && this.showJoints && this.jointPickTargets.length > 0) {
+    // 3. Joint pivot spheres (when enabled, even if skeleton guide limbs are hidden)
+    if (this.showJoints && this.jointPickTargets.length > 0) {
       const hits = this.raycaster.intersectObjects(this.jointPickTargets, false);
       if (hits.length > 0) {
         const componentId = hits[0].object.userData.componentId as string | undefined;
@@ -2322,11 +3302,145 @@ export class VoxelViewportEngine {
     return false;
   }
 
+  private computeCursor3dHit(clientX: number, clientY: number): Vector3Tuple | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    _rayMouse.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    _rayMouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(_rayMouse, this.activeCamera);
+
+    if (this.raycastTargets.length > 0) {
+      const hits = this.raycaster.intersectObjects(this.raycastTargets, false);
+      if (hits.length > 0) {
+        const p = hits[0].point;
+        return {
+          x: Math.round(p.x * 100) / 100,
+          y: Math.round(p.y * 100) / 100,
+          z: Math.round(p.z * 100) / 100,
+        };
+      }
+    }
+    const hitPlane = this.raycaster.ray.intersectPlane(_groundPlane, _planeHitPoint);
+    if (hitPlane) {
+      return {
+        x: Math.round(_planeHitPoint.x * 100) / 100,
+        y: 0,
+        z: Math.round(_planeHitPoint.z * 100) / 100,
+      };
+    }
+    return null;
+  }
+
+  private collectBlocksInMarqueeRect(rectPx: MarqueeRect): string[] {
+    const canvasRect = this.renderer.domElement.getBoundingClientRect();
+    if (canvasRect.width === 0 || canvasRect.height === 0) return [];
+
+    const left = rectPx.x;
+    const right = rectPx.x + rectPx.width;
+    const top = rectPx.y;
+    const bottom = rectPx.y + rectPx.height;
+
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    this.activeCamera.updateMatrixWorld();
+
+    const hits: string[] = [];
+    for (const blk of this.blockMap.values()) {
+      if (!this.isBlockVisible(blk, effectiveHidden)) continue;
+      if (this.isBlockLocked(blk)) continue;
+
+      const corners = getBlockWorldCorners(blk);
+      corners.push(getBlockWorldCenter(blk));
+
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      let anyInFront = false;
+
+      for (const pt of corners) {
+        const proj = pt.clone().project(this.activeCamera);
+        if (proj.z >= -1 && proj.z <= 1) {
+          anyInFront = true;
+        }
+        const sx = (proj.x * 0.5 + 0.5) * canvasRect.width;
+        const sy = (-proj.y * 0.5 + 0.5) * canvasRect.height;
+        if (sx < minX) minX = sx;
+        if (sx > maxX) maxX = sx;
+        if (sy < minY) minY = sy;
+        if (sy > maxY) maxY = sy;
+      }
+
+      if (!anyInFront) continue;
+      if (maxX >= left && minX <= right && maxY >= top && minY <= bottom) {
+        hits.push(blk.id);
+      }
+    }
+    return hits;
+  }
+
+  private buildMarqueeRect(x1: number, y1: number, x2: number, y2: number): MarqueeRect {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const lx1 = x1 - rect.left;
+    const ly1 = y1 - rect.top;
+    const lx2 = x2 - rect.left;
+    const ly2 = y2 - rect.top;
+    return {
+      x: Math.min(lx1, lx2),
+      y: Math.min(ly1, ly2),
+      width: Math.abs(lx2 - lx1),
+      height: Math.abs(ly2 - ly1),
+    };
+  }
+
   private onPointerDown = (e: PointerEvent) => {
     this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
+
+    const gizmoActive =
+      this.transformControls.dragging || this.transformControls.axis !== null;
+
+    if (
+      e.button === 0 &&
+      this.workspaceMode === 'sculpt' &&
+      this.activeTool === 'select' &&
+      !gizmoActive &&
+      (this.marqueeMode || e.shiftKey)
+    ) {
+      this.marqueePending = true;
+      this.marqueeDragging = this.marqueeMode;
+      this.marqueeAdditive = e.shiftKey;
+      this.marqueeStart = { x: e.clientX, y: e.clientY };
+      this.controls.enabled = false;
+      if (this.marqueeDragging) {
+        this.callbacks.onMarqueeChange?.({
+          x: e.clientX - this.renderer.domElement.getBoundingClientRect().left,
+          y: e.clientY - this.renderer.domElement.getBoundingClientRect().top,
+          width: 0,
+          height: 0,
+        });
+      }
+    }
   };
 
   private onPointerMove = (e: PointerEvent) => {
+    if (this.marqueePending) {
+      const dx = e.clientX - this.marqueeStart.x;
+      const dy = e.clientY - this.marqueeStart.y;
+      if (!this.marqueeDragging && dx * dx + dy * dy > 25) {
+        this.marqueeDragging = true;
+      }
+      if (this.marqueeDragging) {
+        this.callbacks.onMarqueeChange?.(
+          this.buildMarqueeRect(
+            this.marqueeStart.x,
+            this.marqueeStart.y,
+            e.clientX,
+            e.clientY,
+          ),
+        );
+      }
+      return;
+    }
+
     if (this.workspaceMode !== 'sculpt' || this.transformControls.dragging) {
       if (this.currentHover !== null) {
         this.currentHover = null;
@@ -2367,10 +3481,47 @@ export class VoxelViewportEngine {
   };
 
   private onPointerUp = (e: PointerEvent) => {
+    if (this.marqueePending) {
+      const wasDragging = this.marqueeDragging;
+      const additive = this.marqueeAdditive || e.shiftKey;
+      this.marqueePending = false;
+      this.marqueeDragging = false;
+      this.controls.enabled = true;
+      this.callbacks.onMarqueeChange?.(null);
+
+      const dx = e.clientX - this.marqueeStart.x;
+      const dy = e.clientY - this.marqueeStart.y;
+      if (wasDragging && dx * dx + dy * dy > 25) {
+        const rect = this.buildMarqueeRect(
+          this.marqueeStart.x,
+          this.marqueeStart.y,
+          e.clientX,
+          e.clientY,
+        );
+        const ids = this.collectBlocksInMarqueeRect(rect);
+        this.callbacks.onMarqueeSelect?.(ids, additive);
+        return;
+      }
+    }
+
     if (this.suppressNextPointerUp) {
       this.suppressNextPointerUp = false;
       return;
     }
+
+    // Alt + Right-Click places 3D Cursor cleanly
+    if (e.button === 2 && this.pointerDownPos.button === 2 && e.altKey && this.workspaceMode === 'sculpt') {
+      const dx = e.clientX - this.pointerDownPos.x;
+      const dy = e.clientY - this.pointerDownPos.y;
+      if (dx * dx + dy * dy <= 25) {
+        const cursorPos = this.computeCursor3dHit(e.clientX, e.clientY);
+        if (cursorPos) {
+          this.callbacks.onSetCursor3d?.(cursorPos);
+        }
+      }
+      return;
+    }
+
     if (e.button !== 0 || this.pointerDownPos.button !== 0) return;
     const dx = e.clientX - this.pointerDownPos.x;
     const dy = e.clientY - this.pointerDownPos.y;
@@ -2410,10 +3561,18 @@ export class VoxelViewportEngine {
         shiftKey: e.shiftKey,
         altKey: e.altKey,
       });
+    } else if (this.activeTool === 'select' && !e.shiftKey && this.selectedIds.length > 0) {
+      this.callbacks.onClearBlockSelection?.();
     }
   };
 
   private onPointerLeave = () => {
+    if (this.marqueePending) {
+      this.marqueePending = false;
+      this.marqueeDragging = false;
+      this.controls.enabled = true;
+      this.callbacks.onMarqueeChange?.(null);
+    }
     if (this.currentHover !== null) {
       this.currentHover = null;
       this.updateHoverVisuals();
@@ -2551,12 +3710,15 @@ export class VoxelViewportEngine {
         if (child instanceof THREE.Mesh) child.geometry.dispose();
       });
     }
+    this.clearGroupDisposing(this.transformedBlocksGroup);
+    this.clearGroupDisposing(this.rotationArcGroup);
     this.clearGroupDisposing(this.articulatedRoot);
     this.clearGroupDisposing(this.skeletonRoot);
     this.clearGroupDisposing(this.activePartHighlightGroup);
     this.clearGroupDisposing(this.jointOverlayGroup);
     this.clearGroupDisposing(this.guideOverlayGroup);
     this.clearGroupDisposing(this.anchorOverlayGroup);
+    this.clearGroupDisposing(this.bindingOverlayGroup);
 
     for (const mat of this.materialCache.values()) {
       mat.dispose();
@@ -2574,16 +3736,18 @@ export class VoxelViewportEngine {
     this.hoverPrimaryEdgeMat.dispose();
     this.hoverMirrorFillMat.dispose();
     this.hoverMirrorEdgeMat.dispose();
-    this.pivotMarkerGroup.traverse((obj) => {
-      if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
-        obj.geometry.dispose();
-        if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => m.dispose());
-        } else {
-          obj.material.dispose();
+    for (const markerGroup of [this.pivotMarkerGroup, this.cursor3dGroup]) {
+      markerGroup.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+          obj.geometry.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material.dispose();
+          }
         }
-      }
-    });
+      });
+    }
 
     this.renderer.dispose();
     if (el.parentElement === this.container) {
