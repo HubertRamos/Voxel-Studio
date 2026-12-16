@@ -32,6 +32,11 @@ import {
   encodeBatchKey,
   getBlockFaceMaterialSlotKeys,
 } from '../voxel/facePaint';
+import {
+  createFaceCellMaterialBundle,
+  decodeCellTextureMapId,
+  type FaceCellGpuMaterialBundle,
+} from '../voxel/faceCellPaint';
 import { createProceduralTexture } from '../materials/textures';
 import {
   getGroupsBoundToComponent,
@@ -122,9 +127,11 @@ interface ExportMaterialRegistry {
 
 function createExportThreeMaterials(
   materials: MfsMaterial[],
+  blocks: BlockMap,
 ): ExportMaterialRegistry {
   const byId = new Map(materials.map((m) => [m.id, m]));
   const matCache = new Map<string, THREE.MeshStandardMaterial>();
+  const cellBundleCache = new Map<string, FaceCellGpuMaterialBundle>();
   const texCache = new Map<string, THREE.Texture>();
 
   const getTex = (textureMapId?: string | null): THREE.Texture | null => {
@@ -147,6 +154,26 @@ function createExportThreeMaterials(
   ): THREE.MeshStandardMaterial => {
     const m = byId.get(materialId) ?? materials[0];
     const resolvedTexId = textureMapId !== undefined ? textureMapId : m?.textureMapId ?? null;
+
+    const cellTarget = decodeCellTextureMapId(resolvedTexId);
+    if (cellTarget && resolvedTexId) {
+      const existingBundle = cellBundleCache.get(resolvedTexId);
+      if (existingBundle) return existingBundle.material;
+      const blk = blocks.get(cellTarget.blockId);
+      if (blk) {
+        const grid = blk.faces?.[cellTarget.face]?.cellGrid;
+        const maxDim = Math.max(1, grid?.cols ?? 1, grid?.rows ?? 1);
+        const pixelScale = Math.max(1, Math.min(16, Math.floor(128 / maxDim)));
+        const bundle = createFaceCellMaterialBundle(blk, cellTarget.face, materials, {
+          pixelScale,
+          preferCanvas: typeof document !== 'undefined',
+          name: `CellPaint_${blk.id}_${cellTarget.face}`,
+        });
+        cellBundleCache.set(resolvedTexId, bundle);
+        return bundle.material;
+      }
+    }
+
     const key = encodeBatchKey(m?.id ?? materialId, resolvedTexId);
     const existing = matCache.get(key);
     if (existing) return existing;
@@ -178,8 +205,10 @@ function createExportThreeMaterials(
   return {
     getOrCreate,
     dispose: () => {
+      for (const b of cellBundleCache.values()) b.dispose();
       for (const m of matCache.values()) m.dispose();
       for (const t of texCache.values()) t.dispose();
+      cellBundleCache.clear();
       matCache.clear();
       texCache.clear();
     },
@@ -333,7 +362,7 @@ export function buildExportSceneGraph(
     : cloneBlockMap(input.blocks);
   const optimizedBlocksAfter = workingBlocks.size;
 
-  const matRegistry = createExportThreeMaterials(input.materials);
+  const matRegistry = createExportThreeMaterials(input.materials, workingBlocks);
   const createdGeometries: THREE.BufferGeometry[] = [];
 
   const root = new THREE.Group();
@@ -632,11 +661,241 @@ function ensureFileReaderPolyfill(): void {
   (globalThis as unknown as { FileReader: unknown }).FileReader = NodeFileReader;
 }
 
+let _crcTable: Uint32Array | null = null;
+function getCrcTable(): Uint32Array {
+  if (_crcTable) return _crcTable;
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  _crcTable = table;
+  return table;
+}
+
+function crc32Bytes(buf: Uint8Array): number {
+  const table = getCrcTable();
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = table[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function adler32Bytes(buf: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  const MOD = 65521;
+  for (let i = 0; i < buf.length; i++) {
+    a = (a + buf[i]) % MOD;
+    b = (b + a) % MOD;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length, false);
+  for (let i = 0; i < 4; i++) {
+    out[4 + i] = type.charCodeAt(i);
+  }
+  out.set(data, 8);
+  const crc = crc32Bytes(out.subarray(4, 8 + data.length));
+  view.setUint32(8 + data.length, crc, false);
+  return out;
+}
+
+/**
+ * Pure TypeScript uncompressed PNG encoder (RFC 2083 / RFC 1950 store blocks)
+ * used solely as a headless Node.js fallback for GLTFExporter texture embedding.
+ */
+function encodeRgbaToPngBytes(
+  rgbaTopDown: Uint8ClampedArray,
+  width: number,
+  height: number,
+): Uint8Array {
+  const rowBytes = width * 4;
+  const raw = new Uint8Array((rowBytes + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const dstOff = y * (rowBytes + 1);
+    raw[dstOff] = 0; // filter type 0 (None)
+    const srcOff = y * rowBytes;
+    raw.set(rgbaTopDown.subarray(srcOff, srcOff + rowBytes), dstOff + 1);
+  }
+
+  // Wrap raw scanlines in valid zlib stream using uncompressed DEFLATE blocks (max 65535 bytes each)
+  const MAX_BLOCK = 65535;
+  const numBlocks = Math.max(1, Math.ceil(raw.length / MAX_BLOCK));
+  const zlibOut = new Uint8Array(2 + raw.length + numBlocks * 5 + 4);
+  zlibOut[0] = 0x78; // CMF
+  zlibOut[1] = 0x01; // FLG (no dict, fastest)
+  let pos = 2;
+  let offset = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const len = Math.min(MAX_BLOCK, raw.length - offset);
+    const isFinal = b === numBlocks - 1 ? 1 : 0;
+    zlibOut[pos++] = isFinal;
+    zlibOut[pos++] = len & 0xff;
+    zlibOut[pos++] = (len >>> 8) & 0xff;
+    const nlen = ~len & 0xffff;
+    zlibOut[pos++] = nlen & 0xff;
+    zlibOut[pos++] = (nlen >>> 8) & 0xff;
+    zlibOut.set(raw.subarray(offset, offset + len), pos);
+    pos += len;
+    offset += len;
+  }
+  const adler = adler32Bytes(raw);
+  const zView = new DataView(zlibOut.buffer);
+  zView.setUint32(pos, adler, false);
+
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const cIhdr = makePngChunk('IHDR', ihdr);
+  const cIdat = makePngChunk('IDAT', zlibOut);
+  const cIend = makePngChunk('IEND', new Uint8Array(0));
+
+  const png = new Uint8Array(sig.length + cIhdr.length + cIdat.length + cIend.length);
+  let p = 0;
+  png.set(sig, p);
+  p += sig.length;
+  png.set(cIhdr, p);
+  p += cIhdr.length;
+  png.set(cIdat, p);
+  p += cIdat.length;
+  png.set(cIend, p);
+  return png;
+}
+
+function ensureNodeCanvasPolyfill(): void {
+  if (typeof document !== 'undefined' || typeof OffscreenCanvas !== 'undefined') return;
+  if (typeof globalThis.ImageData === 'undefined') {
+    class NodeImageData {
+      public data: Uint8ClampedArray;
+      public width: number;
+      public height: number;
+      constructor(data: Uint8ClampedArray, width: number, height: number) {
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    }
+    (globalThis as unknown as { ImageData: unknown }).ImageData = NodeImageData;
+  }
+
+  class NodeOffscreenCanvas {
+    public width: number;
+    public height: number;
+    private pixels: Uint8ClampedArray;
+    private flipVertical = false;
+
+    constructor(width: number, height: number) {
+      this.width = Math.max(1, Math.round(width));
+      this.height = Math.max(1, Math.round(height));
+      this.pixels = new Uint8ClampedArray(this.width * this.height * 4);
+    }
+
+    private ensureBuffer() {
+      const expected = Math.max(1, this.width) * Math.max(1, this.height) * 4;
+      if (this.pixels.length !== expected) {
+        this.pixels = new Uint8ClampedArray(expected);
+      }
+    }
+
+    getContext(_type: string) {
+      const self = this;
+      const ctx = {
+        fillStyle: '#000000',
+        translate: () => {},
+        scale: (_sx: number, sy: number) => {
+          if (sy < 0) self.flipVertical = !self.flipVertical;
+        },
+        fillRect: (_x: number, _y: number, _w: number, _h: number) => {
+          self.ensureBuffer();
+          const hex = ctx.fillStyle.replace('#', '');
+          const r = hex.length === 6 ? parseInt(hex.slice(0, 2), 16) : 0;
+          const g = hex.length === 6 ? parseInt(hex.slice(2, 4), 16) : 0;
+          const b = hex.length === 6 ? parseInt(hex.slice(4, 6), 16) : 0;
+          for (let i = 0; i < self.pixels.length; i += 4) {
+            self.pixels[i] = r;
+            self.pixels[i + 1] = g;
+            self.pixels[i + 2] = b;
+            self.pixels[i + 3] = 255;
+          }
+        },
+        getImageData: (_x: number, _y: number, w: number, h: number) => {
+          self.ensureBuffer();
+          return {
+            data: new Uint8ClampedArray(self.pixels),
+            width: w || self.width,
+            height: h || self.height,
+          };
+        },
+        putImageData: (imgData: { data: Uint8ClampedArray; width: number; height: number }) => {
+          self.ensureBuffer();
+          const w = self.width;
+          const h = self.height;
+          const copyW = Math.min(w, imgData.width);
+          const copyH = Math.min(h, imgData.height);
+          for (let y = 0; y < copyH; y++) {
+            const dstY = self.flipVertical ? h - 1 - y : y;
+            const srcOff = y * imgData.width * 4;
+            const dstOff = dstY * w * 4;
+            self.pixels.set(imgData.data.subarray(srcOff, srcOff + copyW * 4), dstOff);
+          }
+        },
+        drawImage: (
+          source: NodeOffscreenCanvas | { data?: Uint8Array | Uint8ClampedArray; width?: number; height?: number },
+        ) => {
+          self.ensureBuffer();
+          const srcData =
+            source && 'pixels' in source
+              ? source.pixels
+              : source && 'data' in source && source.data
+                ? source.data
+                : null;
+          if (srcData) {
+            const copyLen = Math.min(self.pixels.length, srcData.length);
+            self.pixels.set(srcData.subarray(0, copyLen), 0);
+          }
+        },
+      };
+      return ctx;
+    }
+
+    async convertToBlob(opts?: { type?: string }): Promise<Blob> {
+      this.ensureBuffer();
+      const pngBytes = encodeRgbaToPngBytes(this.pixels, this.width, this.height);
+      const bufferCopy = pngBytes.buffer.slice(
+        pngBytes.byteOffset,
+        pngBytes.byteOffset + pngBytes.byteLength,
+      ) as ArrayBuffer;
+      return new Blob([bufferCopy], { type: opts?.type || 'image/png' });
+    }
+  }
+
+  (globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas =
+    NodeOffscreenCanvas;
+}
+
 export async function exportSceneToGltfOrGlb(
   input: ExportSceneInput,
   options: GltfExportOptions,
 ): Promise<{ data: ArrayBuffer | Record<string, unknown>; stats: BuiltExportStats }> {
   ensureFileReaderPolyfill();
+  ensureNodeCanvasPolyfill();
   const built = buildExportSceneGraph(input, options);
   try {
     const exporter = new GLTFExporter();

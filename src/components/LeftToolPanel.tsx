@@ -6,8 +6,11 @@ import {
   Combine,
   Copy,
   Eraser,
+  Eye,
+  EyeOff,
   FlipHorizontal2,
   Grid2x2,
+  Grid3x3,
   MousePointerClick,
   Move,
   PaintBucket,
@@ -22,6 +25,7 @@ import {
 import type {
   BlockSize,
   FaceUvConfig,
+  FillPreserveMode,
   MfsMaterial,
   PaintMode,
   PaintSubTool,
@@ -32,6 +36,11 @@ import {
   DEFAULT_FACE_UV,
   PROCEDURAL_TEXTURE_PRESETS,
 } from '../materials/textures';
+import {
+  CELL_GRID_PRESETS,
+  MAX_CELL_GRID_RES,
+  MIN_CELL_GRID_RES,
+} from '../voxel/faceCellPaint';
 import { formatCm, MAX_BLOCK_DIM, type FaceSnapMode } from '../voxel/voxelStore';
 
 interface LeftToolPanelProps {
@@ -46,8 +55,22 @@ interface LeftToolPanelProps {
   activeFaceUv: FaceUvConfig;
   onActiveFaceUvChange: (uv: FaceUvConfig) => void;
   selectedFacesCount: number;
+  selectedCellsCount: number;
   selectedBlocksCount: number;
   hasCopiedFaceAppearance: boolean;
+  cellGridCols: number;
+  cellGridRows: number;
+  onCellGridResolutionChange: (cols: number, rows: number) => void;
+  showCellGrid: boolean;
+  onToggleShowCellGrid: () => void;
+  fillPreserveMode: FillPreserveMode;
+  onFillPreserveModeChange: (mode: FillPreserveMode) => void;
+  onApplyCellResolutionToFaces: () => void;
+  onApplyCellResolutionToBlocks: () => void;
+  onFillSelectedBlocksAllFaces: () => void;
+  onPaintSelectedCells: () => void;
+  onEraseSelectedCells: () => void;
+  onClearCellSelection: () => void;
   onPaintSelectedFaces: () => void;
   onEraseSelectedFacesPaint: () => void;
   onCopyFaceProperties: () => void;
@@ -176,8 +199,22 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
   activeFaceUv,
   onActiveFaceUvChange,
   selectedFacesCount,
+  selectedCellsCount,
   selectedBlocksCount,
   hasCopiedFaceAppearance,
+  cellGridCols,
+  cellGridRows,
+  onCellGridResolutionChange,
+  showCellGrid,
+  onToggleShowCellGrid,
+  fillPreserveMode,
+  onFillPreserveModeChange,
+  onApplyCellResolutionToFaces,
+  onApplyCellResolutionToBlocks,
+  onFillSelectedBlocksAllFaces,
+  onPaintSelectedCells,
+  onEraseSelectedCells,
+  onClearCellSelection,
   onPaintSelectedFaces,
   onEraseSelectedFacesPaint,
   onCopyFaceProperties,
@@ -246,29 +283,37 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
         </div>
       </section>
 
-      {/* Per-Face Painting Controls (shown when Paint tool is active or faces are selected) */}
-      {(activeTool === 'paint' || selectedFacesCount > 0) && (
+      {/* Per-Face & Per-Cell Painting Controls (shown when Paint tool is active or faces/cells are selected) */}
+      {(activeTool === 'paint' || selectedFacesCount > 0 || selectedCellsCount > 0) && (
         <section
           data-testid="face-paint-panel"
           className="p-2.5 border-b border-[#252b38] bg-[#12161e] flex flex-col gap-2"
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-1">
             <h2 className="text-[11px] font-semibold text-cyan-300">
-              Pintura por Face
+              Pintura de Superfície
             </h2>
-            {selectedFacesCount > 0 && (
-              <span className="font-mono-tabular text-[10px] text-cyan-200 bg-cyan-500/15 border border-cyan-500/35 rounded px-1.5 py-0.5">
-                {selectedFacesCount} face(s)
-              </span>
-            )}
+            <div className="flex items-center gap-1">
+              {selectedCellsCount > 0 && (
+                <span className="font-mono-tabular text-[10px] text-amber-200 bg-amber-500/15 border border-amber-500/35 rounded px-1.5 py-0.5">
+                  {selectedCellsCount} cél.
+                </span>
+              )}
+              {selectedFacesCount > 0 && (
+                <span className="font-mono-tabular text-[10px] text-cyan-200 bg-cyan-500/15 border border-cyan-500/35 rounded px-1.5 py-0.5">
+                  {selectedFacesCount} face(s)
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* Paint Mode: Face / Block / Selection */}
-          <div className="grid grid-cols-3 rounded border border-[#2a3140] overflow-hidden text-[11px]">
+          {/* Paint Mode: Cell / Face / Block / Selection */}
+          <div className="grid grid-cols-4 rounded border border-[#2a3140] overflow-hidden text-[10px]">
             {(
               [
-                { id: 'face', label: 'Por Face' },
-                { id: 'block', label: 'Por Bloco' },
+                { id: 'cell', label: 'Célula' },
+                { id: 'face', label: 'Face' },
+                { id: 'block', label: 'Bloco' },
                 { id: 'selection', label: 'Seleção' },
               ] as const
             ).map((mode) => (
@@ -288,51 +333,287 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
             ))}
           </div>
 
-          {/* Sub-Tools: Brush / Select Face / Face Eraser */}
-          <div className="grid grid-cols-3 gap-1 text-[11px]">
+          {/* Sub-Tools: Brush / Fill / Select (Cell or Face) / Eraser */}
+          <div className="grid grid-cols-4 gap-1 text-[10px]">
             <button
               type="button"
               data-testid="paint-subtool-brush"
               onClick={() => onPaintSubToolChange('brush')}
-              title="Pincel de pintura"
-              className={`inline-flex items-center justify-center gap-1 py-1 rounded border transition-colors ${
+              title={
+                paintMode === 'cell'
+                  ? 'Pintar células individuais ou arrastando sobre a superfície'
+                  : 'Pincel de pintura'
+              }
+              className={`inline-flex items-center justify-center gap-0.5 py-1 rounded border transition-colors ${
                 paintSubTool === 'brush'
                   ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
                   : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
               }`}
             >
-              <Paintbrush className="w-3 h-3" />
+              <Paintbrush className="w-3 h-3 shrink-0" />
               <span>Pincel</span>
             </button>
             <button
               type="button"
-              data-testid="paint-subtool-select_face"
-              onClick={() => onPaintSubToolChange('select_face')}
-              title="Selecionar múltiplas faces (ou Shift+Clique)"
-              className={`inline-flex items-center justify-center gap-1 py-1 rounded border transition-colors ${
-                paintSubTool === 'select_face'
-                  ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/45'
+              data-testid="paint-subtool-fill"
+              onClick={() => onPaintSubToolChange('fill')}
+              title="Preencher a face inteira (ou todas as faces no modo Bloco)"
+              className={`inline-flex items-center justify-center gap-0.5 py-1 rounded border transition-colors ${
+                paintSubTool === 'fill'
+                  ? 'bg-sky-500/20 text-sky-200 border-sky-500/45'
                   : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
               }`}
             >
-              <MousePointerClick className="w-3 h-3" />
-              <span>Faces</span>
+              <PaintBucket className="w-3 h-3 shrink-0" />
+              <span>Balde</span>
             </button>
+            {paintMode === 'cell' ? (
+              <button
+                type="button"
+                data-testid="paint-subtool-select_cell"
+                onClick={() => onPaintSubToolChange('select_cell')}
+                title="Selecionar células individuais ou arrastando (Shift adiciona)"
+                className={`inline-flex items-center justify-center gap-0.5 py-1 rounded border transition-colors ${
+                  paintSubTool === 'select_cell'
+                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/45'
+                    : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
+                }`}
+              >
+                <MousePointerClick className="w-3 h-3 shrink-0" />
+                <span>Células</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="paint-subtool-select_face"
+                onClick={() => onPaintSubToolChange('select_face')}
+                title="Selecionar múltiplas faces (ou Shift+Clique)"
+                className={`inline-flex items-center justify-center gap-0.5 py-1 rounded border transition-colors ${
+                  paintSubTool === 'select_face'
+                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/45'
+                    : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
+                }`}
+              >
+                <MousePointerClick className="w-3 h-3 shrink-0" />
+                <span>Faces</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="paint-subtool-eraser"
               onClick={() => onPaintSubToolChange('eraser')}
-              title="Remover pintura específica da face e restaurar padrão do bloco"
-              className={`inline-flex items-center justify-center gap-1 py-1 rounded border transition-colors ${
+              title={
+                paintMode === 'cell'
+                  ? 'Apagar células individuais (clique ou arraste)'
+                  : 'Remover pintura específica da face e restaurar padrão do bloco'
+              }
+              className={`inline-flex items-center justify-center gap-0.5 py-1 rounded border transition-colors ${
                 paintSubTool === 'eraser'
                   ? 'bg-rose-500/20 text-rose-200 border-rose-500/45'
                   : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
               }`}
             >
-              <Eraser className="w-3 h-3" />
-              <span>Limpar</span>
+              <Eraser className="w-3 h-3 shrink-0" />
+              <span>Apagar</span>
             </button>
           </div>
+
+          {/* Cell Grid Resolution & Visual Overlay Controls */}
+          {(paintMode === 'cell' || selectedCellsCount > 0) && (
+            <div
+              data-testid="cell-grid-controls"
+              className="bg-[#171c26] border border-[#252d3d] rounded p-2 flex flex-col gap-1.5"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-200">
+                  <Grid3x3 className="w-3 h-3 text-cyan-400" />
+                  <span>Grade de Células</span>
+                </span>
+                <button
+                  type="button"
+                  data-testid="btn-toggle-cell-grid"
+                  aria-pressed={showCellGrid}
+                  onClick={onToggleShowCellGrid}
+                  title="Exibir ou ocultar a grade visual de edição sobre as faces"
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border transition-colors ${
+                    showCellGrid
+                      ? 'bg-cyan-500/15 text-cyan-200 border-cyan-500/40'
+                      : 'bg-[#11141a] text-slate-400 border-[#283040] hover:text-slate-200'
+                  }`}
+                >
+                  {showCellGrid ? (
+                    <Eye className="w-2.5 h-2.5" />
+                  ) : (
+                    <EyeOff className="w-2.5 h-2.5" />
+                  )}
+                  <span>{showCellGrid ? 'Grade' : 'Oculta'}</span>
+                </button>
+              </div>
+
+              {/* Resolution Presets */}
+              <div className="grid grid-cols-6 gap-1">
+                {CELL_GRID_PRESETS.map((res) => {
+                  const active = cellGridCols === res && cellGridRows === res;
+                  return (
+                    <button
+                      key={res}
+                      type="button"
+                      data-testid={`cell-res-preset-${res}`}
+                      onClick={() => onCellGridResolutionChange(res, res)}
+                      className={`py-0.5 rounded text-[10px] font-mono-tabular border transition-colors ${
+                        active
+                          ? 'bg-cyan-500/25 text-cyan-100 border-cyan-400/60'
+                          : 'bg-[#11141a] text-slate-300 border-[#262e3e] hover:bg-[#1e2432]'
+                      }`}
+                    >
+                      {res}×{res}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Custom Cols × Rows */}
+              <div className="grid grid-cols-2 gap-1 text-[10px]">
+                <label className="flex items-center justify-between bg-[#11141a] border border-[#252c3b] rounded px-1.5 py-0.5">
+                  <span className="text-slate-400">Colunas</span>
+                  <input
+                    type="number"
+                    data-testid="cell-res-cols-input"
+                    min={MIN_CELL_GRID_RES}
+                    max={MAX_CELL_GRID_RES}
+                    step={1}
+                    value={cellGridCols}
+                    onChange={(e) =>
+                      onCellGridResolutionChange(
+                        Number(e.target.value) || 1,
+                        cellGridRows,
+                      )
+                    }
+                    className="w-10 bg-transparent font-mono-tabular text-slate-100 text-right focus:outline-none"
+                  />
+                </label>
+                <label className="flex items-center justify-between bg-[#11141a] border border-[#252c3b] rounded px-1.5 py-0.5">
+                  <span className="text-slate-400">Linhas</span>
+                  <input
+                    type="number"
+                    data-testid="cell-res-rows-input"
+                    min={MIN_CELL_GRID_RES}
+                    max={MAX_CELL_GRID_RES}
+                    step={1}
+                    value={cellGridRows}
+                    onChange={(e) =>
+                      onCellGridResolutionChange(
+                        cellGridCols,
+                        Number(e.target.value) || 1,
+                      )
+                    }
+                    className="w-10 bg-transparent font-mono-tabular text-slate-100 text-right focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              {/* Apply Resolution per Face / per Block */}
+              <div className="grid grid-cols-2 gap-1 text-[10px]">
+                <button
+                  type="button"
+                  data-testid="btn-apply-res-faces"
+                  disabled={selectedFacesCount === 0 && selectedCellsCount === 0}
+                  onClick={onApplyCellResolutionToFaces}
+                  title="Alterar resolução apenas da(s) face(s) selecionada(s)"
+                  className="px-1.5 py-1 rounded bg-[#1a2230] hover:bg-[#232d40] text-cyan-200 border border-cyan-500/35 disabled:opacity-40 disabled:pointer-events-none"
+                >
+                  Aplicar na Face
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-apply-res-blocks"
+                  disabled={selectedBlocksCount === 0}
+                  onClick={onApplyCellResolutionToBlocks}
+                  title="Alterar resolução em todas as 6 faces do(s) bloco(s) selecionado(s)"
+                  className="px-1.5 py-1 rounded bg-[#1a2230] hover:bg-[#232d40] text-slate-200 border border-[#2b3446] disabled:opacity-40 disabled:pointer-events-none"
+                >
+                  Aplicar no Bloco
+                </button>
+              </div>
+
+              {/* Selected Cells Batch Actions */}
+              {selectedCellsCount > 0 && (
+                <div className="pt-1 border-t border-[#252d3d] grid grid-cols-3 gap-1 text-[10px]">
+                  <button
+                    type="button"
+                    data-testid="btn-paint-selected-cells"
+                    onClick={onPaintSelectedCells}
+                    className="px-1 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40"
+                  >
+                    Pintar ({selectedCellsCount})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-erase-selected-cells"
+                    onClick={onEraseSelectedCells}
+                    className="px-1 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35"
+                  >
+                    Apagar
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-clear-cell-selection"
+                    onClick={onClearCellSelection}
+                    className="px-1 py-1 rounded bg-[#1a1f29] hover:bg-[#242b39] text-slate-300 border border-[#283040]"
+                  >
+                    Limpar
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Fill Mode Options (Replace vs Preserve Painted Cells + Fill 6 Faces) */}
+          {(paintSubTool === 'fill' || paintMode !== 'cell') && (
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span>Preenchimento</span>
+                <div className="inline-flex rounded border border-[#2a3140] overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="fill-mode-replace"
+                    onClick={() => onFillPreserveModeChange('replace')}
+                    className={`px-1.5 py-0.5 transition-colors ${
+                      fillPreserveMode === 'replace'
+                        ? 'bg-sky-500/25 text-sky-200'
+                        : 'bg-[#171c26] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Substituir
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="fill-mode-preserve"
+                    onClick={() => onFillPreserveModeChange('preserve_painted')}
+                    title="Mantém intactas as células já pintadas e preenche o fundo restante"
+                    className={`px-1.5 py-0.5 transition-colors ${
+                      fillPreserveMode === 'preserve_painted'
+                        ? 'bg-sky-500/25 text-sky-200'
+                        : 'bg-[#171c26] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Preservar Cél.
+                  </button>
+                </div>
+              </div>
+              {selectedBlocksCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="btn-fill-all-block-faces"
+                  onClick={onFillSelectedBlocksAllFaces}
+                  className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded text-[10px] bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/35"
+                >
+                  <PaintBucket className="w-3 h-3" />
+                  <span>Preencher Todas as 6 Faces do Bloco</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Procedural Texture Selector */}
           <div className="flex flex-col gap-1">

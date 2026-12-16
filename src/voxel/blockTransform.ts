@@ -490,13 +490,17 @@ import {
   getBlockFaceMaterialSlotKeys,
   normalToBlockFaceId,
 } from './facePaint';
+import { hasPaintedCellsOnFace } from './faceCellPaint';
 
 /**
  * Builds a centered BoxGeometry(w, h, d) with unit-tiled UVs (1 UV unit per voxel unit)
  * and per-face vertex RGB colors, UV transforms, and compacted material slot indices.
+ * Cell-painted faces retain canonical [0..1] UVs and white vertex colors so their cell texture renders 1:1.
  */
 export function buildTransformedBlockGeometry(
-  block: Pick<VoxelBlock, 'w' | 'h' | 'd' | 'color' | 'materialId' | 'faces'>,
+  block: Pick<VoxelBlock, 'w' | 'h' | 'd' | 'color' | 'materialId' | 'faces'> & {
+    id?: string;
+  },
   materials?: MfsMaterial[],
 ): THREE.BoxGeometry {
   const geo = new THREE.BoxGeometry(block.w, block.h, block.d);
@@ -514,23 +518,33 @@ export function buildTransformedBlockGeometry(
     const nz = normAttr.getZ(i);
     const faceId = normalToBlockFaceId(nx, ny, nz);
     const faceOv = block.faces?.[faceId];
+    const useCellTexture = hasPaintedCellsOnFace(faceOv);
 
     const u = uvAttr.getX(i);
     const v = uvAttr.getY(i);
-    const uSpan = Math.abs(nx) > 0.5 ? block.d : block.w;
-    const vSpan = Math.abs(ny) > 0.5 ? block.d : block.h;
 
-    if (faceOv?.uv) {
-      const [tu, tv] = applyUvTransform(u, v, faceOv.uv);
-      uvAttr.setXY(i, tu * uSpan, tv * vSpan);
+    if (useCellTexture) {
+      // BoxGeometry native UVs already match canonical [0..1] face coordinates
+      uvAttr.setXY(i, u, v);
+      colors[i * 3] = 1;
+      colors[i * 3 + 1] = 1;
+      colors[i * 3 + 2] = 1;
     } else {
-      uvAttr.setXY(i, u * uSpan, v * vSpan);
-    }
+      const uSpan = Math.abs(nx) > 0.5 ? block.d : block.w;
+      const vSpan = Math.abs(ny) > 0.5 ? block.d : block.h;
 
-    col.set(faceOv?.color ?? block.color);
-    colors[i * 3] = col.r;
-    colors[i * 3 + 1] = col.g;
-    colors[i * 3 + 2] = col.b;
+      if (faceOv?.uv) {
+        const [tu, tv] = applyUvTransform(u, v, faceOv.uv);
+        uvAttr.setXY(i, tu * uSpan, tv * vSpan);
+      } else {
+        uvAttr.setXY(i, u * uSpan, v * vSpan);
+      }
+
+      col.set(faceOv?.color ?? block.color);
+      colors[i * 3] = col.r;
+      colors[i * 3 + 1] = col.g;
+      colors[i * 3 + 2] = col.b;
+    }
   }
   uvAttr.needsUpdate = true;
 

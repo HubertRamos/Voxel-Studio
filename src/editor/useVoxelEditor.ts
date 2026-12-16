@@ -14,8 +14,10 @@ import type {
   EntityComponent,
   EntityTemplateId,
   FaceAppearance,
+  FaceCellSelectionKey,
   FaceSelectionKey,
   FaceUvConfig,
+  FillPreserveMode,
   GltfExportOptions,
   ImageExportOptions,
   JointAxesConfig,
@@ -59,11 +61,17 @@ import {
 import {
   applyBuildBlock,
   applyEraseBlocks,
+  applyEraseFaceCells,
   applyEraseFaceOverrides,
+  applyFillBlockAllFaces,
+  applyFillFacesWithMode,
   applyMoveBlocks,
   applyPaintBlocks,
+  applyPaintFaceCells,
   applyPaintFaces,
   applyResizeBlock,
+  applySetBlockCellResolution,
+  applySetFaceCellResolution,
   blocksOverlap,
   clampInt,
   cloneBlockMap,
@@ -96,6 +104,14 @@ import {
   normalToBlockFaceId,
   resolveFaceAppearance,
 } from '../voxel/facePaint';
+import {
+  clampCellResolution,
+  cloneFaceCellGrid,
+  DEFAULT_CELL_GRID_RES,
+  faceCellSelectionKeyStr,
+  normalizeFaceCellSelectionKeys,
+  resolveCellAppearance,
+} from '../voxel/faceCellPaint';
 import {
   createCustomMaterial,
   createDefaultMaterials,
@@ -260,7 +276,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   const [snapMode, setSnapMode] = useState<FaceSnapMode>('cursor');
   const [proportionLock, setProportionLock] = useState<boolean>(false);
 
-  // Per-face painting state
+  // Per-face & per-cell painting state
   const [paintMode, setPaintMode] = useState<PaintMode>('face');
   const [paintSubTool, setPaintSubTool] = useState<PaintSubTool>('brush');
   const [activeTextureMapId, setActiveTextureMapId] = useState<string>('voxel_grid');
@@ -269,6 +285,15 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   }));
   const [copiedFaceAppearance, setCopiedFaceAppearance] =
     useState<CopiedFaceProperties | null>(null);
+  const [selectedCells, setSelectedCells] = useState<FaceCellSelectionKey[]>([]);
+  const [cellGridCols, setCellGridCols] = useState<number>(DEFAULT_CELL_GRID_RES);
+  const [cellGridRows, setCellGridRows] = useState<number>(DEFAULT_CELL_GRID_RES);
+  const [showCellGrid, setShowCellGrid] = useState<boolean>(true);
+  const [fillPreserveMode, setFillPreserveMode] =
+    useState<FillPreserveMode>('replace');
+  const cellStrokeActiveChangedRef = useRef<boolean>(false);
+  const cellStrokeAffectedCountRef = useRef<number>(0);
+  const cellStrokeFirstSelectStepRef = useRef<boolean>(true);
 
   // Free 3D Block Transform state
   const [blockGizmoMode, setBlockGizmoMode] = useState<TransformToolMode>('translate');
@@ -363,6 +388,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     paintSubTool,
     activeTextureMapId,
     activeFaceUv,
+    cellGridCols,
+    cellGridRows,
+    showCellGrid,
+    fillPreserveMode,
+    selectedCells,
     buildSize,
     snapMode,
     activeColor,
@@ -394,6 +424,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     paintSubTool,
     activeTextureMapId,
     activeFaceUv,
+    cellGridCols,
+    cellGridRows,
+    showCellGrid,
+    fillPreserveMode,
+    selectedCells,
     buildSize,
     snapMode,
     activeColor,
@@ -758,6 +793,27 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         normalToBlockFaceId(hit.faceNormal.x, hit.faceNormal.y, hit.faceNormal.z);
 
       if (tool === 'eyedropper') {
+        if (hit.cellCoord) {
+          const cellResolved = resolveCellAppearance(
+            hitBlock,
+            hitFaceId,
+            hit.cellCoord.col,
+            hit.cellCoord.row,
+            s.materials,
+          );
+          const faceResolved = resolveFaceAppearance(hitBlock, hitFaceId, s.materials);
+          selectColor(cellResolved.color);
+          setActiveMaterialId(cellResolved.materialId);
+          setActiveTextureMapId(faceResolved.textureMapId ?? 'voxel_grid');
+          setActiveFaceUv(
+            faceResolved.uv ? { ...faceResolved.uv } : { ...DEFAULT_FACE_UV },
+          );
+          const mat = getMaterialById(s.materials, cellResolved.materialId);
+          notifyStatus(
+            `Célula (${hit.cellCoord.col + 1},${hit.cellCoord.row + 1}) da face ${BLOCK_FACE_SHORT_LABELS[hitFaceId]} capturada: ${cellResolved.color.toUpperCase()} · ${mat.name}`,
+          );
+          return;
+        }
         const resolved = resolveFaceAppearance(hitBlock, hitFaceId, s.materials);
         selectColor(resolved.color);
         setActiveMaterialId(resolved.materialId);
@@ -772,7 +828,8 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
 
       if (
         tool === 'paint' &&
-        (s.paintSubTool === 'select_face' || (modifiers.shiftKey && s.paintMode !== 'block'))
+        (s.paintSubTool === 'select_face' ||
+          (modifiers.shiftKey && s.paintMode !== 'block' && s.paintMode !== 'cell'))
       ) {
         const targetStr = faceSelectionKeyStr({ blockId: hitBlock.id, face: hitFaceId });
         if (modifiers.shiftKey || s.paintSubTool === 'select_face') {
@@ -910,50 +967,28 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         }
 
         if (s.paintMode === 'block') {
-          let workingMap = s.blockMap;
-          const baseBlock = workingMap.get(hitBlock.id);
-          const hadFaces = Boolean(baseBlock?.faces);
-          const blockRes = applyPaintBlocks(
-            workingMap,
+          const res = applyFillBlockAllFaces(
+            s.blockMap,
             [hitBlock.id],
-            s.activeColor,
-            s.activeMaterialId,
+            facePatch,
+            s.fillPreserveMode,
             allowSymmetryEdit,
             guardGroupIds,
           );
-          let nextMap = blockRes.changed ? blockRes.nextMap : cloneBlockMap(workingMap);
-          let changed = blockRes.changed;
 
-          if (hadFaces || resolvedTex !== undefined || cleanUv) {
-            for (const targetId of blockRes.changed ? blockRes.affectedIds : [hitBlock.id]) {
-              const blk = nextMap.get(targetId);
-              if (!blk) continue;
-              let updated = clearAllBlockFaceOverrides(blk);
-              if (resolvedTex !== undefined || cleanUv) {
-                const fullFaces: Partial<Record<BlockFaceId, FaceAppearance>> = {};
-                for (const fid of BLOCK_FACE_IDS) {
-                  fullFaces[fid] = {
-                    color: s.activeColor,
-                    materialId: s.activeMaterialId,
-                    ...(resolvedTex !== undefined ? { textureMapId: resolvedTex } : {}),
-                    ...(cleanUv ? { uv: cleanUv } : {}),
-                  };
-                }
-                updated = { ...updated, faces: fullFaces };
-              }
-              nextMap.set(targetId, updated);
-              changed = true;
-            }
-          }
-
-          if (changed) {
+          if (res.changed) {
             setColorHistory((prev) => pushColorHistory(prev, s.activeColor));
             commitSceneMutation(
-              nextMap,
+              res.nextMap,
               s.groups,
               s.layers,
               s.materials,
               [hitBlock.id],
+            );
+            notifyStatus(
+              s.fillPreserveMode === 'preserve_painted'
+                ? 'Bloco preenchido preservando células pintadas.'
+                : 'Todas as faces do bloco preenchidas.',
             );
             emitTutorialEvent({
               type: 'painted_or_material',
@@ -969,10 +1004,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             s.selectedFaces.length > 0
               ? s.selectedFaces
               : [{ blockId: hitBlock.id, face: hitFaceId }];
-          const res = applyPaintFaces(
+          const res = applyFillFacesWithMode(
             s.blockMap,
             targets,
             facePatch,
+            s.fillPreserveMode,
             allowSymmetryEdit,
             guardGroupIds,
           );
@@ -995,11 +1031,12 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           return;
         }
 
-        // Default: Paint individual face ('face' mode)
-        const res = applyPaintFaces(
+        // Fill subtool or Face mode: fill the clicked face (honoring fillPreserveMode)
+        const res = applyFillFacesWithMode(
           s.blockMap,
           [{ blockId: hitBlock.id, face: hitFaceId }],
           facePatch,
+          s.fillPreserveMode,
           allowSymmetryEdit,
           guardGroupIds,
         );
@@ -1011,6 +1048,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             s.layers,
             s.materials,
             [hitBlock.id],
+          );
+          notifyStatus(
+            s.fillPreserveMode === 'preserve_painted'
+              ? `Face ${BLOCK_FACE_SHORT_LABELS[hitFaceId]} preenchida preservando células pintadas.`
+              : `Face ${BLOCK_FACE_SHORT_LABELS[hitFaceId]} preenchida.`,
           );
           emitTutorialEvent({
             type: 'painted_or_material',
@@ -2293,6 +2335,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       setMaterials(res.materials);
       setSelectedIds(res.selectedIds);
       setSelectedFaces(res.selectedFaces ?? []);
+      setSelectedCells((prev) => prev.filter((c) => res.map.has(c.blockId)));
       setBaseBodies(res.baseBodies ?? []);
       if (res.components) setComponents(res.components);
       if (res.anchors) setAnchors(res.anchors);
@@ -2311,6 +2354,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       setMaterials(res.materials);
       setSelectedIds(res.selectedIds);
       setSelectedFaces(res.selectedFaces ?? []);
+      setSelectedCells((prev) => prev.filter((c) => res.map.has(c.blockId)));
       setBaseBodies(res.baseBodies ?? []);
       if (res.components) setComponents(res.components);
       if (res.anchors) setAnchors(res.anchors);
@@ -4118,6 +4162,12 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
 
   const paintSelectedFaces = useCallback(
     (overridePatch?: FaceAppearance) => {
+      const realOverride =
+        overridePatch &&
+        typeof overridePatch === 'object' &&
+        !('nativeEvent' in overridePatch)
+          ? overridePatch
+          : undefined;
       const targets =
         effectiveSelectedFaces.length > 0
           ? effectiveSelectedFaces
@@ -4136,7 +4186,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
             ? 'none'
             : activeTextureMapId;
       const cleanUv = sanitizeFaceUvConfig(activeFaceUv);
-      const patch: FaceAppearance = overridePatch ?? {
+      const patch: FaceAppearance = realOverride ?? {
         color: activeColor,
         materialId: activeMaterialId,
         textureMapId: resolvedTex,
@@ -4149,10 +4199,11 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           activeEntityComponent.side === 'center' ||
           Boolean(activeEntityComponent.mirrorComponentId));
 
-      const res = applyPaintFaces(
+      const res = applyFillFacesWithMode(
         blockMap,
         targets,
         patch,
+        realOverride ? 'replace' : fillPreserveMode,
         allowSym,
         lockedGroupIds,
       );
@@ -4187,6 +4238,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       effectiveSelectedFaces,
       effectiveSelectedIds,
       emitTutorialEvent,
+      fillPreserveMode,
       groups,
       layers,
       lockedGroupIds,
@@ -4295,6 +4347,9 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
         materialId: copiedFaceAppearance.materialId,
         textureMapId: copiedFaceAppearance.textureMapId,
         ...(copiedFaceAppearance.uv ? { uv: { ...copiedFaceAppearance.uv } } : {}),
+        cellGrid: copiedFaceAppearance.cellGrid
+          ? cloneFaceCellGrid(copiedFaceAppearance.cellGrid)
+          : undefined,
       };
 
       const allowSym =
@@ -4342,6 +4397,502 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       symmetryX,
     ],
   );
+
+  // =========================================================
+  // Per-Cell Surface Painting Actions & Live Stroke Handlers
+  // =========================================================
+
+  const effectiveSelectedCells = useMemo(
+    () => selectedCells.filter((c) => blockMap.has(c.blockId)),
+    [blockMap, selectedCells],
+  );
+
+  const setCellGridResolution = useCallback((cols: number, rows: number) => {
+    setCellGridCols(clampCellResolution(cols));
+    setCellGridRows(clampCellResolution(rows));
+  }, []);
+
+  const handleSetPaintMode = useCallback((nextMode: PaintMode) => {
+    setPaintMode(nextMode);
+    setPaintSubTool((prev) => {
+      if (nextMode === 'cell' && prev === 'select_face') return 'select_cell';
+      if (nextMode !== 'cell' && prev === 'select_cell') return 'select_face';
+      return prev;
+    });
+  }, []);
+
+  const toggleShowCellGrid = useCallback(() => {
+    setShowCellGrid((prev) => !prev);
+  }, []);
+
+  const clearCellSelection = useCallback(() => {
+    setSelectedCells([]);
+  }, []);
+
+  const handleCellStrokeStep = useCallback(
+    (
+      subTool: 'brush' | 'eraser' | 'select_cell',
+      cells: FaceCellSelectionKey[],
+      modifiers: { shiftKey: boolean },
+    ) => {
+      if (cells.length === 0) return;
+      const s = stateRef.current;
+
+      if (subTool === 'select_cell') {
+        const isFirst = cellStrokeFirstSelectStepRef.current;
+        cellStrokeFirstSelectStepRef.current = false;
+        setSelectedCells((prev) => {
+          const base = isFirst && !modifiers.shiftKey ? [] : [...prev];
+          const map = new Map<string, FaceCellSelectionKey>();
+          for (const item of base) {
+            map.set(faceCellSelectionKeyStr(item), item);
+          }
+          for (const cell of cells) {
+            const key = faceCellSelectionKeyStr(cell);
+            if (isFirst && modifiers.shiftKey && cells.length === 1 && map.has(key)) {
+              map.delete(key);
+            } else {
+              map.set(key, cell);
+            }
+          }
+          return normalizeFaceCellSelectionKeys(Array.from(map.values()));
+        });
+        return;
+      }
+
+      const isEntityActive = s.studioMode === 'entity' && s.components.length > 0;
+      const activeComp =
+        isEntityActive && s.selectedComponentId
+          ? s.components.find((c) => c.id === s.selectedComponentId) ?? null
+          : null;
+
+      const guardGroupIds = new Set(s.lockedGroupIds);
+      for (const hid of s.hiddenGroupIds) guardGroupIds.add(hid);
+
+      const allowedCells = cells.filter((cell) => {
+        const blk = s.blockMap.get(cell.blockId);
+        if (!blk) return false;
+        if (isBlockLocked(blk, s.lockedGroupIds, s.lockedLayerIds)) return false;
+        if (isEntityActive) {
+          const compId = resolveBlockJointComponentId(blk, s.components, s.groups);
+          if (compId !== null) {
+            if (!activeComp || !activeComp.visible || activeComp.locked) return false;
+            if (compId !== activeComp.id) return false;
+          }
+        }
+        return true;
+      });
+      if (allowedCells.length === 0) return;
+
+      const allowSym =
+        s.symmetryX &&
+        (!isEntityActive ||
+          activeComp?.side === 'center' ||
+          Boolean(activeComp?.mirrorComponentId));
+
+      const res =
+        subTool === 'eraser'
+          ? applyEraseFaceCells(s.blockMap, allowedCells, allowSym, guardGroupIds)
+          : applyPaintFaceCells(
+              s.blockMap,
+              allowedCells,
+              { color: s.activeColor, materialId: s.activeMaterialId },
+              s.cellGridCols,
+              s.cellGridRows,
+              allowSym,
+              guardGroupIds,
+            );
+
+      if (res.changed) {
+        stateRef.current.blockMap = res.nextMap;
+        setBlockMap(res.nextMap);
+        cellStrokeActiveChangedRef.current = true;
+        cellStrokeAffectedCountRef.current += allowedCells.length;
+      }
+    },
+    [isBlockLocked],
+  );
+
+  const handleCellStrokeEnd = useCallback(
+    (
+      subTool: 'brush' | 'eraser' | 'select_cell',
+      cells: FaceCellSelectionKey[],
+      _modifiers: { shiftKey: boolean },
+    ) => {
+      cellStrokeFirstSelectStepRef.current = true;
+      if (subTool === 'select_cell') {
+        if (cells.length > 0) {
+          notifyStatus(`${cells.length} célula(s) atualizadas na seleção.`);
+        }
+        return;
+      }
+
+      if (!cellStrokeActiveChangedRef.current) {
+        cellStrokeAffectedCountRef.current = 0;
+        return;
+      }
+
+      const s = stateRef.current;
+      const count = cellStrokeAffectedCountRef.current;
+      cellStrokeActiveChangedRef.current = false;
+      cellStrokeAffectedCountRef.current = 0;
+
+      const cleanedFaces = normalizeFaceSelectionKeys(
+        s.selectedFaces.filter((f) => s.blockMap.has(f.blockId)),
+      );
+      const syncedGroups =
+        s.components.length > 0
+          ? syncGroupsWithComponents(s.groups, s.components)
+          : s.groups;
+
+      setHistory((prev) =>
+        pushHistory(
+          prev,
+          s.blockMap,
+          syncedGroups,
+          s.layers,
+          s.materials,
+          s.selectedIds,
+          s.components,
+          s.anchors,
+          cleanedFaces,
+          s.baseBodies,
+        ),
+      );
+      setIsDirty(true);
+      setAnalysisResult(null);
+      setAnalysisError(null);
+
+      if (subTool === 'brush') {
+        setColorHistory((prev) => pushColorHistory(prev, s.activeColor));
+        notifyStatus(
+          count > 1
+            ? `${count} células pintadas (${s.activeColor.toUpperCase()}).`
+            : `Célula pintada (${s.activeColor.toUpperCase()}).`,
+        );
+        emitTutorialEvent({ type: 'painted_or_material' });
+      } else {
+        notifyStatus(
+          count > 1
+            ? `${count} células apagadas para a cor base da face.`
+            : 'Célula apagada para a cor base da face.',
+        );
+      }
+    },
+    [emitTutorialEvent, notifyStatus],
+  );
+
+  const paintSelectedCells = useCallback(() => {
+    if (effectiveSelectedCells.length === 0) {
+      notifyError('Selecione uma ou mais células primeiro.');
+      return;
+    }
+    const allowSym =
+      symmetryX &&
+      (!activeEntityComponent ||
+        activeEntityComponent.side === 'center' ||
+        Boolean(activeEntityComponent.mirrorComponentId));
+
+    const res = applyPaintFaceCells(
+      blockMap,
+      effectiveSelectedCells,
+      { color: activeColor, materialId: activeMaterialId },
+      cellGridCols,
+      cellGridRows,
+      allowSym,
+      lockedGroupIds,
+    );
+    if (res.changed) {
+      setColorHistory((prev) => pushColorHistory(prev, activeColor));
+      commitSceneMutation(
+        res.nextMap,
+        groups,
+        layers,
+        materials,
+        effectiveSelectedIds,
+        components,
+        anchors,
+        effectiveSelectedFaces,
+      );
+      notifyStatus(`${effectiveSelectedCells.length} célula(s) preenchidas.`);
+      emitTutorialEvent({ type: 'painted_or_material' });
+    }
+  }, [
+    activeColor,
+    activeEntityComponent,
+    activeMaterialId,
+    anchors,
+    blockMap,
+    cellGridCols,
+    cellGridRows,
+    commitSceneMutation,
+    components,
+    effectiveSelectedCells,
+    effectiveSelectedFaces,
+    effectiveSelectedIds,
+    emitTutorialEvent,
+    groups,
+    layers,
+    lockedGroupIds,
+    materials,
+    notifyError,
+    notifyStatus,
+    symmetryX,
+  ]);
+
+  const eraseSelectedCells = useCallback(() => {
+    if (effectiveSelectedCells.length === 0) return;
+    const allowSym =
+      symmetryX &&
+      (!activeEntityComponent ||
+        activeEntityComponent.side === 'center' ||
+        Boolean(activeEntityComponent.mirrorComponentId));
+
+    const res = applyEraseFaceCells(
+      blockMap,
+      effectiveSelectedCells,
+      allowSym,
+      lockedGroupIds,
+    );
+    if (res.changed) {
+      commitSceneMutation(
+        res.nextMap,
+        groups,
+        layers,
+        materials,
+        effectiveSelectedIds,
+        components,
+        anchors,
+        effectiveSelectedFaces,
+      );
+      notifyStatus(`${effectiveSelectedCells.length} célula(s) apagadas.`);
+    }
+  }, [
+    activeEntityComponent,
+    anchors,
+    blockMap,
+    commitSceneMutation,
+    components,
+    effectiveSelectedCells,
+    effectiveSelectedFaces,
+    effectiveSelectedIds,
+    groups,
+    layers,
+    lockedGroupIds,
+    materials,
+    notifyStatus,
+    symmetryX,
+  ]);
+
+  const applyCellResolutionToSelectedFaces = useCallback(
+    (colsOverride?: number, rowsOverride?: number) => {
+      const cols = clampCellResolution(colsOverride ?? cellGridCols);
+      const rows = clampCellResolution(rowsOverride ?? cellGridRows);
+      const targets: FaceSelectionKey[] =
+        effectiveSelectedFaces.length > 0
+          ? effectiveSelectedFaces
+          : effectiveSelectedCells.length > 0
+            ? normalizeFaceSelectionKeys(
+                effectiveSelectedCells.map((c) => ({
+                  blockId: c.blockId,
+                  face: c.face,
+                })),
+              )
+            : [];
+
+      if (targets.length === 0) {
+        notifyError('Selecione uma ou mais faces para aplicar a resolução da grade.');
+        return;
+      }
+
+      const allowSym =
+        symmetryX &&
+        (!activeEntityComponent ||
+          activeEntityComponent.side === 'center' ||
+          Boolean(activeEntityComponent.mirrorComponentId));
+
+      const res = applySetFaceCellResolution(
+        blockMap,
+        targets,
+        cols,
+        rows,
+        allowSym,
+        lockedGroupIds,
+      );
+      if (res.changed) {
+        setSelectedCells([]);
+        commitSceneMutation(
+          res.nextMap,
+          groups,
+          layers,
+          materials,
+          effectiveSelectedIds,
+          components,
+          anchors,
+          effectiveSelectedFaces,
+        );
+        notifyStatus(
+          `Resolução ${cols}×${rows} aplicada a ${targets.length} face(s).`,
+        );
+      } else {
+        notifyStatus(`Face(s) já estão na resolução ${cols}×${rows}.`);
+      }
+    },
+    [
+      activeEntityComponent,
+      anchors,
+      blockMap,
+      cellGridCols,
+      cellGridRows,
+      commitSceneMutation,
+      components,
+      effectiveSelectedCells,
+      effectiveSelectedFaces,
+      effectiveSelectedIds,
+      groups,
+      layers,
+      lockedGroupIds,
+      materials,
+      notifyError,
+      notifyStatus,
+      symmetryX,
+    ],
+  );
+
+  const applyCellResolutionToSelectedBlocks = useCallback(
+    (colsOverride?: number, rowsOverride?: number) => {
+      const cols = clampCellResolution(colsOverride ?? cellGridCols);
+      const rows = clampCellResolution(rowsOverride ?? cellGridRows);
+      if (effectiveSelectedIds.length === 0) {
+        notifyError('Selecione pelo menos um bloco para aplicar a resolução.');
+        return;
+      }
+      const allowSym =
+        symmetryX &&
+        (!activeEntityComponent ||
+          activeEntityComponent.side === 'center' ||
+          Boolean(activeEntityComponent.mirrorComponentId));
+
+      const res = applySetBlockCellResolution(
+        blockMap,
+        effectiveSelectedIds,
+        cols,
+        rows,
+        allowSym,
+        lockedGroupIds,
+      );
+      if (res.changed) {
+        setSelectedCells([]);
+        commitSceneMutation(
+          res.nextMap,
+          groups,
+          layers,
+          materials,
+          effectiveSelectedIds,
+          components,
+          anchors,
+          effectiveSelectedFaces,
+        );
+        notifyStatus(
+          `Resolução ${cols}×${rows} aplicada a ${effectiveSelectedIds.length} bloco(s).`,
+        );
+      } else {
+        notifyStatus(`Bloco(s) já estão na resolução ${cols}×${rows}.`);
+      }
+    },
+    [
+      activeEntityComponent,
+      anchors,
+      blockMap,
+      cellGridCols,
+      cellGridRows,
+      commitSceneMutation,
+      components,
+      effectiveSelectedFaces,
+      effectiveSelectedIds,
+      groups,
+      layers,
+      lockedGroupIds,
+      materials,
+      notifyError,
+      notifyStatus,
+      symmetryX,
+    ],
+  );
+
+  const fillSelectedBlocksAllFaces = useCallback(() => {
+    if (effectiveSelectedIds.length === 0) {
+      notifyError('Selecione um ou mais blocos para preencher todas as faces.');
+      return;
+    }
+    const resolvedTex =
+      activeTextureMapId === 'voxel_grid'
+        ? null
+        : activeTextureMapId === 'none'
+          ? 'none'
+          : activeTextureMapId;
+    const cleanUv = sanitizeFaceUvConfig(activeFaceUv);
+    const patch: FaceAppearance = {
+      color: activeColor,
+      materialId: activeMaterialId,
+      textureMapId: resolvedTex,
+      ...(cleanUv ? { uv: cleanUv } : {}),
+    };
+    const allowSym =
+      symmetryX &&
+      (!activeEntityComponent ||
+        activeEntityComponent.side === 'center' ||
+        Boolean(activeEntityComponent.mirrorComponentId));
+
+    const res = applyFillBlockAllFaces(
+      blockMap,
+      effectiveSelectedIds,
+      patch,
+      fillPreserveMode,
+      allowSym,
+      lockedGroupIds,
+    );
+    if (res.changed) {
+      setColorHistory((prev) => pushColorHistory(prev, activeColor));
+      commitSceneMutation(
+        res.nextMap,
+        groups,
+        layers,
+        materials,
+        effectiveSelectedIds,
+        components,
+        anchors,
+        effectiveSelectedFaces,
+      );
+      notifyStatus(
+        fillPreserveMode === 'preserve_painted'
+          ? `${effectiveSelectedIds.length} bloco(s) preenchidos preservando células pintadas.`
+          : `Todas as faces de ${effectiveSelectedIds.length} bloco(s) preenchidas.`,
+      );
+      emitTutorialEvent({ type: 'painted_or_material' });
+    }
+  }, [
+    activeColor,
+    activeEntityComponent,
+    activeFaceUv,
+    activeMaterialId,
+    activeTextureMapId,
+    anchors,
+    blockMap,
+    commitSceneMutation,
+    components,
+    effectiveSelectedFaces,
+    effectiveSelectedIds,
+    emitTutorialEvent,
+    fillPreserveMode,
+    groups,
+    layers,
+    lockedGroupIds,
+    materials,
+    notifyError,
+    notifyStatus,
+    symmetryX,
+  ]);
 
   const duplicateCurrentProject = useCallback(() => {
     const newId = generateProjectId();
@@ -4966,8 +5517,20 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       paintMode,
       paintSubTool,
       selectedFaces: effectiveSelectedFaces,
+      selectedCells: effectiveSelectedCells,
+      cellGridCols,
+      cellGridRows,
+      showCellGrid,
     });
-  }, [effectiveSelectedFaces, paintMode, paintSubTool]);
+  }, [
+    cellGridCols,
+    cellGridRows,
+    effectiveSelectedCells,
+    effectiveSelectedFaces,
+    paintMode,
+    paintSubTool,
+    showCellGrid,
+  ]);
 
   useEffect(() => {
     engineRef.current?.setActiveColor(activeColor);
@@ -5181,7 +5744,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     activeTool,
     setActiveTool,
     paintMode,
-    setPaintMode,
+    setPaintMode: handleSetPaintMode,
     paintSubTool,
     setPaintSubTool,
     activeTextureMapId,
@@ -5198,6 +5761,22 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     copiedFaceAppearance,
     copyFaceProperties,
     pasteFaceProperties,
+    selectedCells: effectiveSelectedCells,
+    cellGridCols,
+    cellGridRows,
+    setCellGridResolution,
+    showCellGrid,
+    toggleShowCellGrid,
+    fillPreserveMode,
+    setFillPreserveMode,
+    handleCellStrokeStep,
+    handleCellStrokeEnd,
+    paintSelectedCells,
+    eraseSelectedCells,
+    clearCellSelection,
+    applyCellResolutionToSelectedFaces,
+    applyCellResolutionToSelectedBlocks,
+    fillSelectedBlocksAllFaces,
     baseBodies,
     addBaseBodyToProject,
     removeBaseBodyGeometry,

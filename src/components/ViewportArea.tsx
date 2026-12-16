@@ -28,6 +28,7 @@ import type {
   BlockSize,
   CameraPreset,
   CameraProjectionMode,
+  FaceCellSelectionKey,
   MfsMaterial,
   ToolId,
   TransformPivotMode,
@@ -99,6 +100,16 @@ interface ViewportAreaProps {
     modifiers: { shiftKey: boolean; altKey: boolean },
   ) => void;
   onHoverChange: (hit: ViewportHitInfo | null) => void;
+  onCellStrokeStep?: (
+    subTool: 'brush' | 'eraser' | 'select_cell',
+    cells: FaceCellSelectionKey[],
+    modifiers: { shiftKey: boolean },
+  ) => void;
+  onCellStrokeEnd?: (
+    subTool: 'brush' | 'eraser' | 'select_cell',
+    cells: FaceCellSelectionKey[],
+    modifiers: { shiftKey: boolean },
+  ) => void;
   onSelectComponent: (componentId: string | null) => void;
   onSelectAnchor: (anchorId: string | null) => void;
   onUpdateComponentPivot: (componentId: string, pivot: Vector3Tuple) => void;
@@ -182,6 +193,8 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   onFrameModel,
   onViewportAction,
   onHoverChange,
+  onCellStrokeStep,
+  onCellStrokeEnd,
   onSelectComponent,
   onSelectAnchor,
   onUpdateComponentPivot,
@@ -221,6 +234,8 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   const callbacksRef = useRef({
     onViewportAction,
     onHoverChange,
+    onCellStrokeStep,
+    onCellStrokeEnd,
     onSelectComponent,
     onSelectAnchor,
     onUpdateComponentPivot,
@@ -237,6 +252,8 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   callbacksRef.current = {
     onViewportAction,
     onHoverChange,
+    onCellStrokeStep,
+    onCellStrokeEnd,
     onSelectComponent,
     onSelectAnchor,
     onUpdateComponentPivot,
@@ -275,6 +292,10 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
       onViewportAction: (tool, hit, modifiers) =>
         callbacksRef.current.onViewportAction(tool, hit, modifiers),
       onHoverChange: (hit) => callbacksRef.current.onHoverChange(hit),
+      onCellStrokeStep: (subTool, cells, modifiers) =>
+        callbacksRef.current.onCellStrokeStep?.(subTool, cells, modifiers),
+      onCellStrokeEnd: (subTool, cells, modifiers) =>
+        callbacksRef.current.onCellStrokeEnd?.(subTool, cells, modifiers),
       onContextLostChange: (lost) => setContextLost(lost),
       onSelectComponent: (id) => callbacksRef.current.onSelectComponent(id),
       onSelectAnchor: (id) => callbacksRef.current.onSelectAnchor(id),

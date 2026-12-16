@@ -2,7 +2,10 @@ import type {
   BlockFaceId,
   BlockSize,
   FaceAppearance,
+  FaceCellPaint,
+  FaceCellSelectionKey,
   FaceSelectionKey,
+  FillPreserveMode,
   LegacyVoxelData,
   ModelBounds,
   VoxelBlock,
@@ -23,6 +26,7 @@ import {
 } from './blockTransform';
 import {
   areFacesCompatibleForMerge,
+  BLOCK_FACE_IDS,
   blockFacesMatch,
   clearBlockFaceAppearance,
   cloneBlockFaces,
@@ -33,6 +37,16 @@ import {
   setBlockFaceAppearance,
   subdivideBlockFaces,
 } from './facePaint';
+import {
+  applyCellsPaintToGrid,
+  buildFilledFaceAppearance,
+  clampCellResolution,
+  cloneFaceCellGrid,
+  eraseCellsFromGrid,
+  mirrorCellCoordAcrossX,
+  mirrorFaceCellGridAcrossX,
+  resizeFaceCellGrid,
+} from './faceCellPaint';
 import * as THREE from 'three';
 
 export const WORKSPACE_MIN_X = -32;
@@ -500,16 +514,23 @@ export function applyPaintFaces(
     ...(patch.materialId !== undefined ? { materialId: patch.materialId } : {}),
     ...(patch.textureMapId !== undefined ? { textureMapId: patch.textureMapId } : {}),
     ...(patch.uv !== undefined ? { uv: patch.uv } : {}),
+    ...('cellGrid' in patch
+      ? { cellGrid: patch.cellGrid ? cloneFaceCellGrid(patch.cellGrid) : undefined }
+      : {}),
   };
 
   const nextMap = cloneBlockMap(map);
   const affectedSet = new Set<string>();
 
-  const applyToTarget = (blockId: string, face: BlockFaceId) => {
+  const applyToTarget = (blockId: string, face: BlockFaceId, mirrored = false) => {
     const cur = nextMap.get(blockId);
     if (!cur) return;
     if (cur.groupId && lockedGroups?.has(cur.groupId)) return;
-    const updated = setBlockFaceAppearance(cur, face, cleanPatch);
+    const effectivePatch: FaceAppearance =
+      mirrored && cleanPatch.cellGrid
+        ? { ...cleanPatch, cellGrid: mirrorFaceCellGridAcrossX(cleanPatch.cellGrid) }
+        : cleanPatch;
+    const updated = setBlockFaceAppearance(cur, face, effectivePatch);
     if (!blockFacesMatch(cur.faces, updated.faces)) {
       nextMap.set(blockId, updated);
       affectedSet.add(blockId);
@@ -519,18 +540,18 @@ export function applyPaintFaces(
   for (const target of targets) {
     const blk = nextMap.get(target.blockId);
     if (!blk) continue;
-    applyToTarget(blk.id, target.face);
+    applyToTarget(blk.id, target.face, false);
 
     if (symmetryX) {
       const mirrorFace = mirrorFaceIdAcrossX(target.face);
       if (isCenteredOnSymmetryX(blk)) {
         if (mirrorFace !== target.face) {
-          applyToTarget(blk.id, mirrorFace);
+          applyToTarget(blk.id, mirrorFace, true);
         }
       } else {
         const counter = findSymmetryCounterpart(nextMap, blk);
         if (counter) {
-          applyToTarget(counter.id, mirrorFace);
+          applyToTarget(counter.id, mirrorFace, true);
         }
       }
     }
@@ -541,6 +562,329 @@ export function applyPaintFaces(
     changed: affectedSet.size > 0,
     affectedIds: Array.from(affectedSet),
   };
+}
+
+export function applyFillFacesWithMode(
+  map: BlockMap,
+  targets: FaceSelectionKey[],
+  patch: Pick<FaceAppearance, 'color' | 'materialId' | 'textureMapId' | 'uv'>,
+  preserveMode: FillPreserveMode,
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  const nextMap = cloneBlockMap(map);
+  const affectedSet = new Set<string>();
+
+  const fillOne = (blockId: string, face: BlockFaceId) => {
+    const cur = nextMap.get(blockId);
+    if (!cur) return;
+    if (cur.groupId && lockedGroups?.has(cur.groupId)) return;
+    const filled = buildFilledFaceAppearance(cur.faces?.[face], patch, preserveMode);
+    const updated = setBlockFaceAppearance(cur, face, filled);
+    if (!blockFacesMatch(cur.faces, updated.faces)) {
+      nextMap.set(blockId, updated);
+      affectedSet.add(blockId);
+    }
+  };
+
+  for (const target of targets) {
+    const blk = nextMap.get(target.blockId);
+    if (!blk) continue;
+    fillOne(blk.id, target.face);
+
+    if (symmetryX) {
+      const mirrorFace = mirrorFaceIdAcrossX(target.face);
+      if (isCenteredOnSymmetryX(blk)) {
+        if (mirrorFace !== target.face) {
+          fillOne(blk.id, mirrorFace);
+        }
+      } else {
+        const counter = findSymmetryCounterpart(nextMap, blk);
+        if (counter) {
+          fillOne(counter.id, mirrorFace);
+        }
+      }
+    }
+  }
+
+  return {
+    nextMap: affectedSet.size > 0 ? nextMap : map,
+    changed: affectedSet.size > 0,
+    affectedIds: Array.from(affectedSet),
+  };
+}
+
+export function applyFillBlockAllFaces(
+  map: BlockMap,
+  blockIds: string[],
+  patch: Pick<FaceAppearance, 'color' | 'materialId' | 'textureMapId' | 'uv'>,
+  preserveMode: FillPreserveMode,
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  const nextMap = cloneBlockMap(map);
+  const affectedSet = new Set<string>();
+
+  const fillBlock = (blockId: string) => {
+    const cur = nextMap.get(blockId);
+    if (!cur) return;
+    if (cur.groupId && lockedGroups?.has(cur.groupId)) return;
+    let working: VoxelBlock = {
+      ...cur,
+      ...(preserveMode === 'replace' && patch.color
+        ? { color: normalizeHexColor(patch.color) }
+        : {}),
+      ...(preserveMode === 'replace' && patch.materialId
+        ? { materialId: patch.materialId }
+        : {}),
+    };
+    for (const face of BLOCK_FACE_IDS) {
+      const filled = buildFilledFaceAppearance(working.faces?.[face], patch, preserveMode);
+      working = setBlockFaceAppearance(working, face, filled);
+    }
+    if (
+      working.color !== cur.color ||
+      working.materialId !== cur.materialId ||
+      !blockFacesMatch(cur.faces, working.faces)
+    ) {
+      nextMap.set(blockId, working);
+      affectedSet.add(blockId);
+    }
+  };
+
+  for (const id of blockIds) {
+    const blk = nextMap.get(id);
+    if (!blk) continue;
+    fillBlock(blk.id);
+    if (symmetryX) {
+      const counter = findSymmetryCounterpart(nextMap, blk);
+      if (counter) {
+        fillBlock(counter.id);
+      }
+    }
+  }
+
+  return {
+    nextMap: affectedSet.size > 0 ? nextMap : map,
+    changed: affectedSet.size > 0,
+    affectedIds: Array.from(affectedSet),
+  };
+}
+
+export function applyPaintFaceCells(
+  map: BlockMap,
+  targets: FaceCellSelectionKey[],
+  paint: FaceCellPaint,
+  defaultCols: number,
+  defaultRows: number,
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  if (targets.length === 0) {
+    return { nextMap: map, changed: false, affectedIds: [] };
+  }
+
+  const nextMap = cloneBlockMap(map);
+  const affectedSet = new Set<string>();
+
+  // Group cells per (blockId, face) so each face updates cleanly in one pass
+  const grouped = new Map<string, { blockId: string; face: BlockFaceId; coords: Array<{ col: number; row: number }> }>();
+  const enqueue = (blockId: string, face: BlockFaceId, col: number, row: number) => {
+    const key = `${blockId}:${face}`;
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = { blockId, face, coords: [] };
+      grouped.set(key, entry);
+    }
+    entry.coords.push({ col, row });
+  };
+
+  for (const target of targets) {
+    const blk = nextMap.get(target.blockId);
+    if (!blk) continue;
+    if (blk.groupId && lockedGroups?.has(blk.groupId)) continue;
+    const cols = blk.faces?.[target.face]?.cellGrid?.cols ?? clampCellResolution(defaultCols);
+    enqueue(blk.id, target.face, target.col, target.row);
+
+    if (symmetryX) {
+      const mirrorFace = mirrorFaceIdAcrossX(target.face);
+      const mc = mirrorCellCoordAcrossX(target.col, target.row, cols);
+      if (isCenteredOnSymmetryX(blk)) {
+        if (mirrorFace !== target.face || mc.col !== target.col) {
+          enqueue(blk.id, mirrorFace, mc.col, mc.row);
+        }
+      } else {
+        const counter = findSymmetryCounterpart(nextMap, blk);
+        if (counter && !(counter.groupId && lockedGroups?.has(counter.groupId))) {
+          const counterCols =
+            counter.faces?.[mirrorFace]?.cellGrid?.cols ?? clampCellResolution(defaultCols);
+          const cmc = mirrorCellCoordAcrossX(target.col, target.row, counterCols);
+          enqueue(counter.id, mirrorFace, cmc.col, cmc.row);
+        }
+      }
+    }
+  }
+
+  for (const entry of grouped.values()) {
+    const cur = nextMap.get(entry.blockId);
+    if (!cur) continue;
+    const existingGrid = cur.faces?.[entry.face]?.cellGrid;
+    const nextGrid = applyCellsPaintToGrid(
+      existingGrid,
+      entry.coords,
+      paint,
+      defaultCols,
+      defaultRows,
+    );
+    const updated = setBlockFaceAppearance(cur, entry.face, { cellGrid: nextGrid });
+    if (!blockFacesMatch(cur.faces, updated.faces)) {
+      nextMap.set(entry.blockId, updated);
+      affectedSet.add(entry.blockId);
+    }
+  }
+
+  return {
+    nextMap: affectedSet.size > 0 ? nextMap : map,
+    changed: affectedSet.size > 0,
+    affectedIds: Array.from(affectedSet),
+  };
+}
+
+export function applyEraseFaceCells(
+  map: BlockMap,
+  targets: FaceCellSelectionKey[],
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  if (targets.length === 0) {
+    return { nextMap: map, changed: false, affectedIds: [] };
+  }
+
+  const nextMap = cloneBlockMap(map);
+  const affectedSet = new Set<string>();
+
+  const grouped = new Map<string, { blockId: string; face: BlockFaceId; coords: Array<{ col: number; row: number }> }>();
+  const enqueue = (blockId: string, face: BlockFaceId, col: number, row: number) => {
+    const key = `${blockId}:${face}`;
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = { blockId, face, coords: [] };
+      grouped.set(key, entry);
+    }
+    entry.coords.push({ col, row });
+  };
+
+  for (const target of targets) {
+    const blk = nextMap.get(target.blockId);
+    if (!blk) continue;
+    if (blk.groupId && lockedGroups?.has(blk.groupId)) continue;
+    const grid = blk.faces?.[target.face]?.cellGrid;
+    enqueue(blk.id, target.face, target.col, target.row);
+
+    if (symmetryX && grid) {
+      const mirrorFace = mirrorFaceIdAcrossX(target.face);
+      const mc = mirrorCellCoordAcrossX(target.col, target.row, grid.cols);
+      if (isCenteredOnSymmetryX(blk)) {
+        if (mirrorFace !== target.face || mc.col !== target.col) {
+          enqueue(blk.id, mirrorFace, mc.col, mc.row);
+        }
+      } else {
+        const counter = findSymmetryCounterpart(nextMap, blk);
+        if (counter && !(counter.groupId && lockedGroups?.has(counter.groupId))) {
+          const counterCols = counter.faces?.[mirrorFace]?.cellGrid?.cols ?? grid.cols;
+          const cmc = mirrorCellCoordAcrossX(target.col, target.row, counterCols);
+          enqueue(counter.id, mirrorFace, cmc.col, cmc.row);
+        }
+      }
+    }
+  }
+
+  for (const entry of grouped.values()) {
+    const cur = nextMap.get(entry.blockId);
+    if (!cur) continue;
+    const existingGrid = cur.faces?.[entry.face]?.cellGrid;
+    if (!existingGrid) continue;
+    const nextGrid = eraseCellsFromGrid(existingGrid, entry.coords);
+    const updated = setBlockFaceAppearance(cur, entry.face, { cellGrid: nextGrid });
+    if (!blockFacesMatch(cur.faces, updated.faces)) {
+      nextMap.set(entry.blockId, updated);
+      affectedSet.add(entry.blockId);
+    }
+  }
+
+  return {
+    nextMap: affectedSet.size > 0 ? nextMap : map,
+    changed: affectedSet.size > 0,
+    affectedIds: Array.from(affectedSet),
+  };
+}
+
+export function applySetFaceCellResolution(
+  map: BlockMap,
+  targets: FaceSelectionKey[],
+  cols: number,
+  rows: number,
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  const nextCols = clampCellResolution(cols);
+  const nextRows = clampCellResolution(rows);
+  const nextMap = cloneBlockMap(map);
+  const affectedSet = new Set<string>();
+
+  const updateOne = (blockId: string, face: BlockFaceId) => {
+    const cur = nextMap.get(blockId);
+    if (!cur) return;
+    if (cur.groupId && lockedGroups?.has(cur.groupId)) return;
+    const resized = resizeFaceCellGrid(cur.faces?.[face]?.cellGrid, nextCols, nextRows);
+    const updated = setBlockFaceAppearance(cur, face, { cellGrid: resized });
+    if (!blockFacesMatch(cur.faces, updated.faces)) {
+      nextMap.set(blockId, updated);
+      affectedSet.add(blockId);
+    }
+  };
+
+  for (const target of targets) {
+    const blk = nextMap.get(target.blockId);
+    if (!blk) continue;
+    updateOne(blk.id, target.face);
+    if (symmetryX) {
+      const mirrorFace = mirrorFaceIdAcrossX(target.face);
+      if (isCenteredOnSymmetryX(blk)) {
+        if (mirrorFace !== target.face) {
+          updateOne(blk.id, mirrorFace);
+        }
+      } else {
+        const counter = findSymmetryCounterpart(nextMap, blk);
+        if (counter) {
+          updateOne(counter.id, mirrorFace);
+        }
+      }
+    }
+  }
+
+  return {
+    nextMap: affectedSet.size > 0 ? nextMap : map,
+    changed: affectedSet.size > 0,
+    affectedIds: Array.from(affectedSet),
+  };
+}
+
+export function applySetBlockCellResolution(
+  map: BlockMap,
+  blockIds: string[],
+  cols: number,
+  rows: number,
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  const targets: FaceSelectionKey[] = [];
+  for (const blockId of blockIds) {
+    for (const face of BLOCK_FACE_IDS) {
+      targets.push({ blockId, face });
+    }
+  }
+  return applySetFaceCellResolution(map, targets, cols, rows, symmetryX, lockedGroups);
 }
 
 export function applyEraseFaceOverrides(
@@ -1247,6 +1591,11 @@ export function countUniqueColors(map: BlockMap): number {
     if (b.faces) {
       for (const face of Object.values(b.faces)) {
         if (face?.color) colors.add(face.color);
+        if (face?.cellGrid) {
+          for (const cell of Object.values(face.cellGrid.cells)) {
+            if (cell?.color) colors.add(cell.color);
+          }
+        }
       }
     }
   }

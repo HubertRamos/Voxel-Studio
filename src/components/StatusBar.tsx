@@ -20,6 +20,7 @@ interface StatusBarProps {
   paintMode?: PaintMode;
   paintSubTool?: PaintSubTool;
   selectedFacesCount?: number;
+  selectedCellsCount?: number;
   blockGizmoMode?: TransformToolMode;
   transformSpace?: TransformSpace;
   symmetryX: boolean;
@@ -46,6 +47,7 @@ const TOOL_LABELS: Record<ToolId, string> = {
 };
 
 const PAINT_MODE_LABELS: Record<PaintMode, string> = {
+  cell: 'Por Célula',
   face: 'Por Face',
   block: 'Por Bloco',
   selection: 'Por Seleção',
@@ -53,8 +55,10 @@ const PAINT_MODE_LABELS: Record<PaintMode, string> = {
 
 const PAINT_SUBTOOL_LABELS: Record<PaintSubTool, string> = {
   brush: 'Pincel',
+  fill: 'Preenchimento',
   select_face: 'Selecionar Faces',
-  eraser: 'Borracha de Face',
+  select_cell: 'Selecionar Células',
+  eraser: 'Borracha',
 };
 
 const GIZMO_LABELS: Record<TransformToolMode, string> = {
@@ -78,6 +82,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   paintMode,
   paintSubTool,
   selectedFacesCount = 0,
+  selectedCellsCount = 0,
   blockGizmoMode,
   transformSpace,
   symmetryX,
@@ -137,6 +142,17 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </>
         )}
 
+        {selectedCellsCount > 0 && (
+          <>
+            <span className="text-slate-600" aria-hidden="true">
+              ·
+            </span>
+            <span className="font-mono-tabular text-amber-300 whitespace-nowrap">
+              Células sel.: {selectedCellsCount}
+            </span>
+          </>
+        )}
+
         {activeComponentName && (
           <>
             <span className="text-slate-600" aria-hidden="true">
@@ -176,10 +192,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                     hoveredBlock.d,
                     spatialUnit.baseUnitCm,
                   )})${
-                    hoverHit.faceId
-                      ? ` · Face ${BLOCK_FACE_SHORT_LABELS[hoverHit.faceId]}`
-                      : ''
-                  }`
+                  hoverHit.faceId
+                    ? ` · Face ${BLOCK_FACE_SHORT_LABELS[hoverHit.faceId]}${
+                        hoverHit.cellCoord && hoverHit.cellResolution
+                          ? ` · Cél. (${hoverHit.cellCoord.col + 1},${hoverHit.cellCoord.row + 1} / ${hoverHit.cellResolution.cols}×${hoverHit.cellResolution.rows})`
+                          : ''
+                      }`
+                    : ''
+                }`
                 : ''}
             </span>
           </>

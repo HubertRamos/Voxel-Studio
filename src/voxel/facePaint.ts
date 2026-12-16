@@ -2,6 +2,7 @@ import type {
   BlockFaceId,
   CopiedFaceProperties,
   FaceAppearance,
+  FaceCellGrid,
   FaceSelectionKey,
   FaceUvConfig,
   MfsMaterial,
@@ -14,6 +15,15 @@ import {
   normalizeTextureMapId,
   sanitizeFaceUvConfig,
 } from '../materials/textures';
+import {
+  cloneFaceCellGrid,
+  encodeCellTextureMapId,
+  faceCellGridEquals,
+  hasPaintedCellsOnFace,
+  mirrorFaceCellGridAcrossX,
+  sanitizeFaceCellGrid,
+  sliceFaceCellGrid,
+} from './faceCellPaint';
 
 export const BLOCK_FACE_IDS: readonly BlockFaceId[] = [
   'px',
@@ -139,11 +149,16 @@ export function sanitizeFaceAppearance(
   if (cleanUv) {
     out.uv = cleanUv;
   }
+  const cleanCellGrid = sanitizeFaceCellGrid(raw.cellGrid);
+  if (cleanCellGrid) {
+    out.cellGrid = cleanCellGrid;
+  }
   if (
     out.color === undefined &&
     out.materialId === undefined &&
     out.textureMapId === undefined &&
-    out.uv === undefined
+    out.uv === undefined &&
+    out.cellGrid === undefined
   ) {
     return undefined;
   }
@@ -178,6 +193,7 @@ export function cloneBlockFaces(
     const cloned = sanitizeFaceAppearance({
       ...f,
       uv: f.uv ? { ...f.uv } : undefined,
+      cellGrid: f.cellGrid ? cloneFaceCellGrid(f.cellGrid) : undefined,
     });
     if (cloned) {
       out[face] = cloned;
@@ -200,6 +216,7 @@ export function mirrorBlockFacesAcrossX(
     const cloned = sanitizeFaceAppearance({
       ...f,
       uv: f.uv ? { ...f.uv } : undefined,
+      cellGrid: f.cellGrid ? mirrorFaceCellGridAcrossX(f.cellGrid) : undefined,
     });
     if (cloned) {
       out[mirroredFace] = cloned;
@@ -221,7 +238,8 @@ export function faceAppearanceEquals(
     ca.color === cb.color &&
     ca.materialId === cb.materialId &&
     ca.textureMapId === cb.textureMapId &&
-    faceUvEquals(ca.uv, cb.uv)
+    faceUvEquals(ca.uv, cb.uv) &&
+    faceCellGridEquals(ca.cellGrid, cb.cellGrid)
   );
 }
 
@@ -243,6 +261,8 @@ export interface ResolvedFaceAppearance {
   materialId: string;
   textureMapId: string | null;
   uv?: FaceUvConfig;
+  cellGrid?: FaceCellGrid;
+  hasPaintedCells: boolean;
   opacity: number;
   hasOverride: boolean;
 }
@@ -260,11 +280,14 @@ export function resolveFaceAppearance(
     ov?.textureMapId !== undefined
       ? ov.textureMapId
       : normalizeTextureMapId(mat.textureMapId);
+  const hasPaintedCells = hasPaintedCellsOnFace(ov);
   return {
     color,
     materialId: mat.id,
     textureMapId: textureMapId ?? null,
     uv: ov?.uv,
+    cellGrid: ov?.cellGrid,
+    hasPaintedCells,
     opacity: mat.opacity,
     hasOverride: Boolean(ov),
   };
@@ -280,7 +303,8 @@ export function setBlockFaceAppearance(
   const merged = sanitizeFaceAppearance({
     ...existing,
     ...patch,
-    uv: patch.uv !== undefined ? patch.uv : existing.uv,
+    uv: 'uv' in patch ? patch.uv : existing.uv,
+    cellGrid: 'cellGrid' in patch ? patch.cellGrid : existing.cellGrid,
   });
 
   if (merged) {
@@ -336,7 +360,25 @@ export function extractCopiedFaceProperties(
     materialId: resolved.materialId,
     textureMapId: resolved.textureMapId,
     ...(resolved.uv ? { uv: { ...resolved.uv } } : {}),
+    ...(resolved.cellGrid ? { cellGrid: cloneFaceCellGrid(resolved.cellGrid) } : {}),
   };
+}
+
+function sliceFaceAppearanceForSubdivide(
+  faceApp: FaceAppearance,
+  uMin: number,
+  uMax: number,
+  vMin: number,
+  vMax: number,
+): FaceAppearance | undefined {
+  if (!faceApp.cellGrid) {
+    return sanitizeFaceAppearance(faceApp);
+  }
+  const slicedGrid = sliceFaceCellGrid(faceApp.cellGrid, uMin, uMax, vMin, vMax);
+  return sanitizeFaceAppearance({
+    ...faceApp,
+    cellGrid: slicedGrid,
+  });
 }
 
 export function subdivideBlockFaces(
@@ -351,22 +393,58 @@ export function subdivideBlockFaces(
   if (!parentBlock.faces) return undefined;
   const out: Partial<Record<BlockFaceId, FaceAppearance>> = {};
   if (ix === nxCount - 1 && parentBlock.faces.px) {
-    out.px = sanitizeFaceAppearance(parentBlock.faces.px);
+    out.px = sliceFaceAppearanceForSubdivide(
+      parentBlock.faces.px,
+      1 - (iz + 1) / nzCount,
+      1 - iz / nzCount,
+      iy / nyCount,
+      (iy + 1) / nyCount,
+    );
   }
   if (ix === 0 && parentBlock.faces.nx) {
-    out.nx = sanitizeFaceAppearance(parentBlock.faces.nx);
+    out.nx = sliceFaceAppearanceForSubdivide(
+      parentBlock.faces.nx,
+      iz / nzCount,
+      (iz + 1) / nzCount,
+      iy / nyCount,
+      (iy + 1) / nyCount,
+    );
   }
   if (iy === nyCount - 1 && parentBlock.faces.py) {
-    out.py = sanitizeFaceAppearance(parentBlock.faces.py);
+    out.py = sliceFaceAppearanceForSubdivide(
+      parentBlock.faces.py,
+      ix / nxCount,
+      (ix + 1) / nxCount,
+      1 - (iz + 1) / nzCount,
+      1 - iz / nzCount,
+    );
   }
   if (iy === 0 && parentBlock.faces.ny) {
-    out.ny = sanitizeFaceAppearance(parentBlock.faces.ny);
+    out.ny = sliceFaceAppearanceForSubdivide(
+      parentBlock.faces.ny,
+      ix / nxCount,
+      (ix + 1) / nxCount,
+      iz / nzCount,
+      (iz + 1) / nzCount,
+    );
   }
   if (iz === nzCount - 1 && parentBlock.faces.pz) {
-    out.pz = sanitizeFaceAppearance(parentBlock.faces.pz);
+    out.pz = sliceFaceAppearanceForSubdivide(
+      parentBlock.faces.pz,
+      ix / nxCount,
+      (ix + 1) / nxCount,
+      iy / nyCount,
+      (iy + 1) / nyCount,
+    );
   }
   if (iz === 0 && parentBlock.faces.nz) {
-    out.nz = sanitizeFaceAppearance(parentBlock.faces.nz);
+    out.nz = sliceFaceAppearanceForSubdivide(
+      parentBlock.faces.nz,
+      1 - (ix + 1) / nxCount,
+      1 - ix / nxCount,
+      iy / nyCount,
+      (iy + 1) / nyCount,
+    );
   }
   return cloneBlockFaces(out);
 }
@@ -384,6 +462,13 @@ export function areFacesCompatibleForMerge(
         ? ['px', 'nx', 'pz', 'nz']
         : ['px', 'nx', 'py', 'ny'];
   for (const f of sideFaces) {
+    // Never merge blocks whose side faces carry per-cell artwork (would stretch/distort cells)
+    if (
+      hasPaintedCellsOnFace(negBlock.faces?.[f]) ||
+      hasPaintedCellsOnFace(posBlock.faces?.[f])
+    ) {
+      return false;
+    }
     if (!faceAppearanceEquals(negBlock.faces?.[f], posBlock.faces?.[f])) {
       return false;
     }
@@ -459,7 +544,7 @@ export interface MaterialSlotDescriptor {
 }
 
 export function getBlockFaceMaterialSlotKeys(
-  block: Pick<VoxelBlock, 'color' | 'materialId' | 'faces'>,
+  block: Pick<VoxelBlock, 'color' | 'materialId' | 'faces'> & { id?: string },
   materials: MfsMaterial[],
 ): {
   slots: MaterialSlotDescriptor[];
@@ -473,7 +558,11 @@ export function getBlockFaceMaterialSlotKeys(
 
   BLOCK_FACE_IDS.forEach((face, idx) => {
     const resolved = resolveFaceAppearance(block, face, materials);
-    const key = encodeBatchKey(resolved.materialId, resolved.textureMapId);
+    const effectiveTexId =
+      resolved.hasPaintedCells && block.id
+        ? encodeCellTextureMapId(block.id, face)
+        : resolved.textureMapId;
+    const key = encodeBatchKey(resolved.materialId, effectiveTexId);
     let slotIdx = slotMap.get(key);
     if (slotIdx === undefined) {
       slotIdx = slots.length;
@@ -481,7 +570,7 @@ export function getBlockFaceMaterialSlotKeys(
       slots.push({
         key,
         materialId: resolved.materialId,
-        textureMapId: resolved.textureMapId,
+        textureMapId: effectiveTexId,
       });
     }
     faceSlotIndices[idx] = slotIdx;

@@ -706,7 +706,12 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                             style={{ backgroundColor: resolved.color }}
                           />
                         )}
-                        <span>{BLOCK_FACE_SHORT_LABELS[item.face]}</span>
+                        <span>
+                          {BLOCK_FACE_SHORT_LABELS[item.face]}
+                          {resolved?.cellGrid
+                            ? ` ${resolved.cellGrid.cols}×${resolved.cellGrid.rows}`
+                            : ''}
+                        </span>
                         <button
                           type="button"
                           aria-label={`Remover face ${BLOCK_FACE_SHORT_LABELS[item.face]}`}
@@ -1160,7 +1165,11 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                               return (
                                 <div
                                   key={fid}
-                                  title={`Face ${BLOCK_FACE_SHORT_LABELS[fid]}: ${resolved.color}`}
+                                  title={`Face ${BLOCK_FACE_SHORT_LABELS[fid]}: ${resolved.color}${
+                                    resolved.cellGrid
+                                      ? ` · Grade ${resolved.cellGrid.cols}×${resolved.cellGrid.rows}`
+                                      : ''
+                                  }`}
                                   className="flex flex-col items-center gap-0.5 bg-[#11141a] border border-[#262e3e] rounded py-0.5"
                                 >
                                   <span
@@ -1170,6 +1179,11 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                                   <span className="text-[9px] font-mono-tabular text-slate-400">
                                     {BLOCK_FACE_SHORT_LABELS[fid]}
                                   </span>
+                                  {resolved.cellGrid && (
+                                    <span className="text-[8px] font-mono-tabular text-cyan-300 leading-none">
+                                      {resolved.cellGrid.cols}×{resolved.cellGrid.rows}
+                                    </span>
+                                  )}
                                 </div>
                               );
                             })}

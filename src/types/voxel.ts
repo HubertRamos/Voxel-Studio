@@ -100,11 +100,28 @@ export interface FaceUvConfig {
   rotationDeg: number;
 }
 
+export interface FaceCellCoord {
+  col: number;
+  row: number;
+}
+
+export interface FaceCellPaint {
+  color?: string;
+  materialId?: string;
+}
+
+export interface FaceCellGrid {
+  cols: number;
+  rows: number;
+  cells: Record<string, FaceCellPaint>;
+}
+
 export interface FaceAppearance {
   color?: string;
   materialId?: string;
   textureMapId?: string | null;
   uv?: FaceUvConfig;
+  cellGrid?: FaceCellGrid;
 }
 
 export interface FaceSelectionKey {
@@ -112,14 +129,23 @@ export interface FaceSelectionKey {
   face: BlockFaceId;
 }
 
-export type PaintMode = 'face' | 'block' | 'selection';
-export type PaintSubTool = 'brush' | 'select_face' | 'eraser';
+export interface FaceCellSelectionKey {
+  blockId: string;
+  face: BlockFaceId;
+  col: number;
+  row: number;
+}
+
+export type PaintMode = 'cell' | 'face' | 'block' | 'selection';
+export type PaintSubTool = 'brush' | 'fill' | 'select_face' | 'select_cell' | 'eraser';
+export type FillPreserveMode = 'replace' | 'preserve_painted';
 
 export interface CopiedFaceProperties {
   color: string;
   materialId: string;
   textureMapId: string | null;
   uv?: FaceUvConfig;
+  cellGrid?: FaceCellGrid;
 }
 
 export type BaseBodyArchetypeId =

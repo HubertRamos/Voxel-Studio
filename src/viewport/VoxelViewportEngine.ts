@@ -8,6 +8,8 @@ import type {
   CameraPreset,
   CameraProjectionMode,
   EntityComponent,
+  FaceCellCoord,
+  FaceCellSelectionKey,
   FaceSelectionKey,
   MfsAnchorPoint,
   MfsGroup,
@@ -61,6 +63,7 @@ import {
 import {
   buildChunkGeometryBuffers,
   computeDirtyChunks,
+  getCellTextureOnlyDiffFaces,
   groupBlocksByChunk,
   SpatialOccupancyIndex,
 } from '../voxel/voxelMesher';
@@ -73,6 +76,20 @@ import {
   mirrorFaceIdAcrossX,
   normalToBlockFaceId,
 } from '../voxel/facePaint';
+import {
+  computeCellWorldTransform,
+  computeFaceCellFromWorldPoint,
+  createFaceCellMaterialBundle,
+  decodeCellTextureMapId,
+  DEFAULT_CELL_GRID_RES,
+  faceCellSelectionKeyStr,
+  getFaceCellResolution,
+  getFaceSpans,
+  hasPaintedCellsOnFace,
+  mirrorCellCoordAcrossX,
+  updateFaceCellMaterialBundleInPlace,
+  type FaceCellGpuMaterialBundle,
+} from '../voxel/faceCellPaint';
 import {
   getGroupsBoundToComponent,
   orderComponentsTopologically,
@@ -97,6 +114,10 @@ export interface ViewportHitInfo {
   hitCell: VoxelCoord;
   faceNormal: VoxelCoord;
   faceId?: BlockFaceId | null;
+  hitPoint?: Vector3Tuple;
+  faceUv?: { u: number; v: number };
+  cellCoord?: FaceCellCoord | null;
+  cellResolution?: { cols: number; rows: number } | null;
   isGround: boolean;
   isSkeletonSurface?: boolean;
   skeletonComponentId?: string | null;
@@ -129,6 +150,16 @@ export interface ViewportCallbacks {
     modifiers: { shiftKey: boolean; altKey: boolean },
   ) => void;
   onHoverChange: (hit: ViewportHitInfo | null) => void;
+  onCellStrokeStep?: (
+    subTool: 'brush' | 'eraser' | 'select_cell',
+    cells: FaceCellSelectionKey[],
+    modifiers: { shiftKey: boolean },
+  ) => void;
+  onCellStrokeEnd?: (
+    subTool: 'brush' | 'eraser' | 'select_cell',
+    cells: FaceCellSelectionKey[],
+    modifiers: { shiftKey: boolean },
+  ) => void;
   onContextLostChange?: (lost: boolean) => void;
   onSelectComponent?: (componentId: string | null) => void;
   onSelectAnchor?: (anchorId: string | null) => void;
@@ -322,6 +353,7 @@ export class VoxelViewportEngine {
   private articulatedMeshes: THREE.Mesh[] = [];
   private skeletonPickTargets: THREE.Mesh[] = [];
   private materialCache = new Map<string, THREE.MeshStandardMaterial>();
+  private cellMaterialBundles = new Map<string, FaceCellGpuMaterialBundle>();
   private proceduralTexCache = new Map<string, THREE.Texture>();
   private occupancyIndex: SpatialOccupancyIndex | null = null;
 
@@ -396,6 +428,20 @@ export class VoxelViewportEngine {
   private selectedFaceFillMat: THREE.MeshBasicMaterial;
   private selectedFaceEdgeMat: THREE.LineBasicMaterial;
 
+  // Cell painting visual overlays
+  private cellGridOverlayGroup = new THREE.Group();
+  private cellGridLineMat: THREE.LineBasicMaterial;
+  private cellGridMirrorLineMat: THREE.LineBasicMaterial;
+  private cellHoverPrimaryGroup: THREE.Group;
+  private cellHoverFillMat: THREE.MeshBasicMaterial;
+  private cellHoverEdgeMat: THREE.LineBasicMaterial;
+  private cellHoverMirrorGroup: THREE.Group;
+  private cellHoverMirrorFillMat: THREE.MeshBasicMaterial;
+  private cellHoverMirrorEdgeMat: THREE.LineBasicMaterial;
+  private selectedCellsGroup = new THREE.Group();
+  private selectedCellFillMat: THREE.MeshBasicMaterial;
+  private selectedCellEdgeMat: THREE.LineBasicMaterial;
+
   private raycaster = new THREE.Raycaster();
   private pointerDownPos = { x: 0, y: 0, button: -1 };
   private lastHoverTime = 0;
@@ -404,6 +450,14 @@ export class VoxelViewportEngine {
   private marqueeDragging = false;
   private marqueeAdditive = false;
   private marqueeStart = { x: 0, y: 0 };
+
+  // Active drag-stroke state for cell painting/erasing/selecting
+  private cellStrokeActive = false;
+  private cellStrokeSubTool: 'brush' | 'eraser' | 'select_cell' = 'brush';
+  private cellStrokeShift = false;
+  private cellStrokeCells: FaceCellSelectionKey[] = [];
+  private cellStrokeSeen = new Set<string>();
+  private cellStrokeLastCell: FaceCellSelectionKey | null = null;
 
   private activeTool: ToolId = 'build';
   private activeColor = '#f59e0b';
@@ -414,6 +468,10 @@ export class VoxelViewportEngine {
   private paintMode: PaintMode = 'face';
   private paintSubTool: PaintSubTool = 'brush';
   private selectedFaces: FaceSelectionKey[] = [];
+  private selectedCells: FaceCellSelectionKey[] = [];
+  private cellGridCols = DEFAULT_CELL_GRID_RES;
+  private cellGridRows = DEFAULT_CELL_GRID_RES;
+  private showCellGrid = true;
   private currentHover: ViewportHitInfo | null = null;
 
   private frameId = 0;
@@ -684,6 +742,78 @@ export class VoxelViewportEngine {
     this.selectedFaceEdgeMat = new THREE.LineBasicMaterial({ color: 0x67e8f9 });
     this.selectedFacesGroup.renderOrder = 17;
     this.scene.add(this.selectedFacesGroup);
+
+    // Cell painting overlays (grid lines, hovered cell quad, selected cells quads)
+    this.cellGridLineMat = new THREE.LineBasicMaterial({
+      color: 0xe2e8f0,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+    });
+    this.cellGridMirrorLineMat = new THREE.LineBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    this.cellGridOverlayGroup.renderOrder = 19;
+    this.scene.add(this.cellGridOverlayGroup);
+
+    this.cellHoverFillMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.52,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    this.cellHoverEdgeMat = new THREE.LineBasicMaterial({ color: 0xffffff });
+    this.cellHoverPrimaryGroup = new THREE.Group();
+    const cPrimaryFill = new THREE.Mesh(this.faceQuadGeo, this.cellHoverFillMat);
+    cPrimaryFill.raycast = () => {};
+    const cPrimaryEdge = new THREE.LineSegments(this.faceQuadEdgeGeo, this.cellHoverEdgeMat);
+    cPrimaryEdge.raycast = () => {};
+    this.cellHoverPrimaryGroup.add(cPrimaryFill, cPrimaryEdge);
+    this.cellHoverPrimaryGroup.renderOrder = 21;
+    this.cellHoverPrimaryGroup.visible = false;
+    this.scene.add(this.cellHoverPrimaryGroup);
+
+    this.cellHoverMirrorFillMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.38,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    this.cellHoverMirrorEdgeMat = new THREE.LineBasicMaterial({ color: 0xfcd34d });
+    this.cellHoverMirrorGroup = new THREE.Group();
+    const cMirrorFill = new THREE.Mesh(this.faceQuadGeo, this.cellHoverMirrorFillMat);
+    cMirrorFill.raycast = () => {};
+    const cMirrorEdge = new THREE.LineSegments(this.faceQuadEdgeGeo, this.cellHoverMirrorEdgeMat);
+    cMirrorEdge.raycast = () => {};
+    this.cellHoverMirrorGroup.add(cMirrorFill, cMirrorEdge);
+    this.cellHoverMirrorGroup.renderOrder = 21;
+    this.cellHoverMirrorGroup.visible = false;
+    this.scene.add(this.cellHoverMirrorGroup);
+
+    this.selectedCellFillMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.34,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.selectedCellEdgeMat = new THREE.LineBasicMaterial({ color: 0x7dd3fc });
+    this.selectedCellsGroup.renderOrder = 20;
+    this.scene.add(this.selectedCellsGroup);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.activeCamera);
@@ -1031,6 +1161,30 @@ export class VoxelViewportEngine {
     matDef: MfsMaterial,
     textureMapId?: string | null,
   ): THREE.MeshStandardMaterial {
+    const cellTarget = decodeCellTextureMapId(textureMapId);
+    if (cellTarget && textureMapId) {
+      const blk = this.blockMap.get(cellTarget.blockId);
+      let bundle = this.cellMaterialBundles.get(textureMapId);
+      if (blk) {
+        if (!bundle) {
+          bundle = createFaceCellMaterialBundle(blk, cellTarget.face, this.materials, {
+            pixelScale: 1,
+            preferCanvas: true,
+          });
+          this.cellMaterialBundles.set(textureMapId, bundle);
+        } else {
+          updateFaceCellMaterialBundleInPlace(bundle, blk, cellTarget.face, this.materials, {
+            pixelScale: 1,
+            preferCanvas: true,
+          });
+        }
+        return bundle.material;
+      }
+      if (bundle) {
+        return bundle.material;
+      }
+    }
+
     const texKey = normalizeTextureMapId(textureMapId);
     const cacheKey = texKey === 'voxel_grid' ? matDef.id : `${matDef.id}@@${texKey}`;
     let mat = this.materialCache.get(cacheKey);
@@ -1059,6 +1213,37 @@ export class VoxelViewportEngine {
     mat.needsUpdate = true;
 
     return mat;
+  }
+
+  private pruneStaleCellMaterialBundles(blocks: BlockMap) {
+    for (const [key, bundle] of this.cellMaterialBundles.entries()) {
+      const decoded = decodeCellTextureMapId(key);
+      if (!decoded) continue;
+      const blk = blocks.get(decoded.blockId);
+      if (!blk || !hasPaintedCellsOnFace(blk.faces?.[decoded.face])) {
+        bundle.dispose();
+        this.cellMaterialBundles.delete(key);
+      }
+    }
+  }
+
+  private updateCellMaterialBundlesInPlace(
+    targets: Array<{ blockId: string; face: BlockFaceId }>,
+    blocks: BlockMap,
+    materials: MfsMaterial[],
+  ) {
+    for (const item of targets) {
+      const blk = blocks.get(item.blockId);
+      if (!blk) continue;
+      const key = `__cellgrid__:${item.blockId}:${item.face}`;
+      const bundle = this.cellMaterialBundles.get(key);
+      if (bundle) {
+        updateFaceCellMaterialBundleInPlace(bundle, blk, item.face, materials, {
+          pixelScale: 1,
+          preferCanvas: true,
+        });
+      }
+    }
   }
 
   private getMaterialsForTransformedBlock(
@@ -1195,7 +1380,7 @@ export class VoxelViewportEngine {
     hiddenLayers: Set<string>,
     hiddenKey: string,
     materialsChanged: boolean,
-  ) {
+  ): { structuralChanged: boolean } {
     const diff = computeDirtyChunks(
       this.prevBlocks,
       chunkSourceBlocks,
@@ -1204,7 +1389,16 @@ export class VoxelViewportEngine {
       materialsChanged,
     );
 
-    if (diff.dirtyChunkKeys.size > 0 || diff.fullRebuild) {
+    if (diff.cellTextureOnlyFaces.length > 0) {
+      this.updateCellMaterialBundlesInPlace(
+        diff.cellTextureOnlyFaces,
+        chunkSourceBlocks,
+        materials,
+      );
+    }
+
+    const structuralChanged = diff.dirtyChunkKeys.size > 0 || diff.fullRebuild;
+    if (structuralChanged) {
       this.occupancyIndex = new SpatialOccupancyIndex(
         chunkSourceBlocks,
         materials,
@@ -1268,6 +1462,29 @@ export class VoxelViewportEngine {
     }
 
     this.prevBlocks = cloneBlockMap(chunkSourceBlocks);
+    return { structuralChanged };
+  }
+
+  private transformedBlocksNeedGeometryRebuild(
+    prevBlocks: BlockMap,
+    nextBlocks: BlockMap,
+    materialsChanged: boolean,
+    hiddenChanged: boolean,
+  ): boolean {
+    if (materialsChanged || hiddenChanged) return true;
+    for (const [id, prevBlk] of prevBlocks.entries()) {
+      const nextBlk = nextBlocks.get(id);
+      const prevTrans = hasBlockTransform(prevBlk);
+      const nextTrans = nextBlk ? hasBlockTransform(nextBlk) : false;
+      if (!prevTrans && !nextTrans) continue;
+      if (!nextBlk || prevTrans !== nextTrans) return true;
+      const cellOnly = getCellTextureOnlyDiffFaces(prevBlk, nextBlk);
+      if (cellOnly === null) return true;
+    }
+    for (const [id, nextBlk] of nextBlocks.entries()) {
+      if (!prevBlocks.has(id) && hasBlockTransform(nextBlk)) return true;
+    }
+    return false;
   }
 
   public syncSceneData(params: {
@@ -1279,6 +1496,7 @@ export class VoxelViewportEngine {
     lockedLayers?: Set<string>;
     groups?: MfsGroup[];
   }) {
+    const prevSnapshot = this.prevBlocks;
     this.blockMap = params.blocks;
     this.materials = params.materials;
     this.hiddenGroups = params.hiddenGroups;
@@ -1301,6 +1519,7 @@ export class VoxelViewportEngine {
       .join(',')}|${this.isolatedComponentId ?? ''}`;
 
     const materialsChanged = matSig !== this.prevMaterialsSig;
+    const hiddenChanged = hiddenKey !== this.prevHiddenKey;
     if (materialsChanged) {
       for (const m of params.materials) {
         this.getOrUpdateThreeMaterial(m);
@@ -1311,9 +1530,29 @@ export class VoxelViewportEngine {
           }
         }
       }
+      // Refresh all existing cell material bundles when base material properties change
+      for (const key of this.cellMaterialBundles.keys()) {
+        const decoded = decodeCellTextureMapId(key);
+        if (!decoded) continue;
+        const blk = params.blocks.get(decoded.blockId);
+        const bundle = this.cellMaterialBundles.get(key);
+        if (blk && bundle) {
+          updateFaceCellMaterialBundleInPlace(bundle, blk, decoded.face, params.materials, {
+            pixelScale: 1,
+            preferCanvas: true,
+          });
+        }
+      }
     }
 
-    this.rebuildChunksForMap(
+    const needsTransformedRebuild = this.transformedBlocksNeedGeometryRebuild(
+      prevSnapshot,
+      params.blocks,
+      materialsChanged,
+      hiddenChanged,
+    );
+
+    const { structuralChanged } = this.rebuildChunksForMap(
       params.blocks,
       params.materials,
       effectiveHiddenGroups,
@@ -1321,18 +1560,28 @@ export class VoxelViewportEngine {
       hiddenKey,
       materialsChanged,
     );
-    this.rebuildTransformedMeshes(params.blocks, params.materials, effectiveHiddenGroups);
-    this.refreshRaycastTargets();
+
+    if (needsTransformedRebuild) {
+      this.rebuildTransformedMeshes(params.blocks, params.materials, effectiveHiddenGroups);
+    }
+
+    if (structuralChanged || needsTransformedRebuild) {
+      this.pruneStaleCellMaterialBundles(params.blocks);
+      this.refreshRaycastTargets();
+    }
 
     this.prevHiddenKey = hiddenKey;
     this.prevMaterialsSig = matSig;
 
-    this.rebuildArticulatedHierarchy();
+    if (structuralChanged || needsTransformedRebuild || this.isArticulatedRenderActive()) {
+      this.rebuildArticulatedHierarchy();
+    }
     this.rebuildSkeletonVisuals();
     this.updateActivePartHighlight();
     this.updateOverlays();
     this.updateSelectionVisual();
     this.updateSelectedFacesVisual();
+    this.updateSelectedCellsVisual();
     this.updateHoverVisuals();
     this.syncTransformGizmo();
     this.requestRender();
@@ -1476,6 +1725,17 @@ export class VoxelViewportEngine {
   private isCachedMaterial(mat: THREE.Material): boolean {
     for (const m of this.materialCache.values()) {
       if (m === mat) return true;
+    }
+    for (const bundle of this.cellMaterialBundles.values()) {
+      if (bundle.material === mat) return true;
+    }
+    if (
+      mat === this.cellGridLineMat ||
+      mat === this.cellGridMirrorLineMat ||
+      mat === this.selectedCellFillMat ||
+      mat === this.selectedCellEdgeMat
+    ) {
+      return true;
     }
     return false;
   }
@@ -2768,11 +3028,28 @@ export class VoxelViewportEngine {
     paintMode: PaintMode;
     paintSubTool: PaintSubTool;
     selectedFaces: FaceSelectionKey[];
+    selectedCells?: FaceCellSelectionKey[];
+    cellGridCols?: number;
+    cellGridRows?: number;
+    showCellGrid?: boolean;
   }) {
     this.paintMode = config.paintMode;
     this.paintSubTool = config.paintSubTool;
     this.selectedFaces = config.selectedFaces;
+    if (config.selectedCells !== undefined) {
+      this.selectedCells = config.selectedCells;
+    }
+    if (config.cellGridCols !== undefined) {
+      this.cellGridCols = config.cellGridCols;
+    }
+    if (config.cellGridRows !== undefined) {
+      this.cellGridRows = config.cellGridRows;
+    }
+    if (config.showCellGrid !== undefined) {
+      this.showCellGrid = config.showCellGrid;
+    }
     this.updateSelectedFacesVisual();
+    this.updateSelectedCellsVisual();
     this.updateHoverVisuals();
     this.requestRender();
   }
@@ -3176,6 +3453,176 @@ export class VoxelViewportEngine {
     }
   }
 
+  private buildCellGridLinesOnFace(
+    block: VoxelBlock,
+    faceId: BlockFaceId,
+    cols: number,
+    rows: number,
+    lineMat: THREE.LineBasicMaterial,
+  ): THREE.LineSegments {
+    const positions: number[] = [];
+    // Unit plane in [-0.5, 0.5] x [-0.5, 0.5]
+    for (let c = 0; c <= cols; c++) {
+      const x = c / cols - 0.5;
+      positions.push(x, -0.5, 0, x, 0.5, 0);
+    }
+    for (let r = 0; r <= rows; r++) {
+      const y = r / rows - 0.5;
+      positions.push(-0.5, y, 0, 0.5, y, 0);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    const lines = new THREE.LineSegments(geo, lineMat);
+    lines.raycast = () => {};
+    this.positionFaceQuadOnBlock(lines, block, faceId);
+    // Exact full face coverage (override 0.96 inset used by face selection fills)
+    const scl = getBlockScaleVector(block);
+    const spans = getFaceSpans(block, faceId);
+    let uScale = scl.x;
+    let vScale = scl.y;
+    if (faceId === 'px' || faceId === 'nx') {
+      uScale = scl.z;
+      vScale = scl.y;
+    } else if (faceId === 'py' || faceId === 'ny') {
+      uScale = scl.x;
+      vScale = scl.z;
+    }
+    lines.scale.set(spans.uSpan * uScale, spans.vSpan * vScale, 1);
+    return lines;
+  }
+
+  private updateCellGridOverlay(
+    hoverBlock: VoxelBlock | null,
+    hoverFace: BlockFaceId | null,
+  ) {
+    this.clearGroupDisposing(this.cellGridOverlayGroup);
+    const shouldShow =
+      this.workspaceMode === 'sculpt' &&
+      this.activeTool === 'paint' &&
+      this.paintMode === 'cell' &&
+      this.showCellGrid &&
+      this.showGeometry &&
+      !this.isArticulatedRenderActive();
+    this.cellGridOverlayGroup.visible = shouldShow;
+    if (!shouldShow) return;
+
+    const added = new Set<string>();
+    const addFaceGrid = (
+      blk: VoxelBlock,
+      faceId: BlockFaceId,
+      isMirror: boolean,
+    ) => {
+      const key = `${blk.id}:${faceId}`;
+      if (added.has(key)) return;
+      added.add(key);
+      const { cols, rows } = getFaceCellResolution(
+        blk,
+        faceId,
+        this.cellGridCols,
+        this.cellGridRows,
+      );
+      const lines = this.buildCellGridLinesOnFace(
+        blk,
+        faceId,
+        cols,
+        rows,
+        isMirror ? this.cellGridMirrorLineMat : this.cellGridLineMat,
+      );
+      this.cellGridOverlayGroup.add(lines);
+    };
+
+    if (hoverBlock && hoverFace) {
+      addFaceGrid(hoverBlock, hoverFace, false);
+      if (this.symmetryX && this.paintSubTool !== 'select_face') {
+        const mirrorFace = mirrorFaceIdAcrossX(hoverFace);
+        if (isCenteredOnSymmetryX(hoverBlock)) {
+          if (mirrorFace !== hoverFace) {
+            addFaceGrid(hoverBlock, mirrorFace, true);
+          }
+        } else {
+          const counter = findSymmetryCounterpart(this.blockMap, hoverBlock);
+          if (counter) {
+            addFaceGrid(counter, mirrorFace, true);
+          }
+        }
+      }
+    }
+
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    for (const sel of this.selectedFaces) {
+      const blk = this.blockMap.get(sel.blockId);
+      if (!blk || !this.isBlockVisible(blk, effectiveHidden)) continue;
+      addFaceGrid(blk, sel.face, false);
+    }
+  }
+
+  private updateSelectedCellsVisual() {
+    while (this.selectedCellsGroup.children.length > 0) {
+      this.selectedCellsGroup.remove(this.selectedCellsGroup.children[0]);
+    }
+    const visible =
+      this.showGeometry &&
+      !this.isArticulatedRenderActive() &&
+      this.selectedCells.length > 0;
+    this.selectedCellsGroup.visible = visible;
+    if (!visible) return;
+
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    for (const item of this.selectedCells) {
+      const blk = this.blockMap.get(item.blockId);
+      if (!blk || !this.isBlockVisible(blk, effectiveHidden)) continue;
+      const { cols, rows } = getFaceCellResolution(
+        blk,
+        item.face,
+        this.cellGridCols,
+        this.cellGridRows,
+      );
+      if (item.col < 0 || item.col >= cols || item.row < 0 || item.row >= rows) continue;
+      const xform = computeCellWorldTransform(
+        blk,
+        item.face,
+        cols,
+        rows,
+        item.col,
+        item.row,
+        0.02,
+      );
+      const wrapper = new THREE.Group();
+      const fill = new THREE.Mesh(this.faceQuadGeo, this.selectedCellFillMat);
+      fill.raycast = () => {};
+      const edge = new THREE.LineSegments(this.faceQuadEdgeGeo, this.selectedCellEdgeMat);
+      edge.raycast = () => {};
+      wrapper.add(fill, edge);
+      wrapper.position.copy(xform.position);
+      wrapper.quaternion.copy(xform.quaternion);
+      wrapper.scale.set(
+        Math.max(0.02, xform.cellWidth * 0.94),
+        Math.max(0.02, xform.cellHeight * 0.94),
+        1,
+      );
+      this.selectedCellsGroup.add(wrapper);
+    }
+  }
+
+  private positionCellHoverGroup(
+    group: THREE.Group,
+    block: VoxelBlock,
+    faceId: BlockFaceId,
+    cols: number,
+    rows: number,
+    col: number,
+    row: number,
+  ) {
+    const xform = computeCellWorldTransform(block, faceId, cols, rows, col, row, 0.024);
+    group.position.copy(xform.position);
+    group.quaternion.copy(xform.quaternion);
+    group.scale.set(
+      Math.max(0.02, xform.cellWidth * 0.95),
+      Math.max(0.02, xform.cellHeight * 0.95),
+      1,
+    );
+  }
+
   private updateHoverVisuals() {
     if (this.workspaceMode !== 'sculpt') {
       this.hoverPrimaryGroup.visible = false;
@@ -3183,6 +3630,9 @@ export class VoxelViewportEngine {
       this.faceIndicatorMesh.visible = false;
       this.faceHoverPrimaryGroup.visible = false;
       this.faceHoverMirrorGroup.visible = false;
+      this.cellHoverPrimaryGroup.visible = false;
+      this.cellHoverMirrorGroup.visible = false;
+      this.updateCellGridOverlay(null, null);
       return;
     }
 
@@ -3193,6 +3643,9 @@ export class VoxelViewportEngine {
       this.faceIndicatorMesh.visible = false;
       this.faceHoverPrimaryGroup.visible = false;
       this.faceHoverMirrorGroup.visible = false;
+      this.cellHoverPrimaryGroup.visible = false;
+      this.cellHoverMirrorGroup.visible = false;
+      this.updateCellGridOverlay(null, null);
       return;
     }
 
@@ -3201,6 +3654,9 @@ export class VoxelViewportEngine {
     if (this.activeTool === 'build') {
       this.faceHoverPrimaryGroup.visible = false;
       this.faceHoverMirrorGroup.visible = false;
+      this.cellHoverPrimaryGroup.visible = false;
+      this.cellHoverMirrorGroup.visible = false;
+      this.updateCellGridOverlay(null, null);
       const pos = computeFacePlacement({
         isGround: hit.isGround,
         hitCell: hit.hitCell,
@@ -3292,24 +3748,137 @@ export class VoxelViewportEngine {
       this.hoverMirrorGroup.visible = false;
       this.faceHoverPrimaryGroup.visible = false;
       this.faceHoverMirrorGroup.visible = false;
+      this.cellHoverPrimaryGroup.visible = false;
+      this.cellHoverMirrorGroup.visible = false;
+      this.updateCellGridOverlay(null, null);
       return;
     }
 
-    // Per-face hover highlight when painting faces, selecting faces, or erasing face paint
+    const hitFaceId =
+      hit.faceId ??
+      normalToBlockFaceId(hit.faceNormal.x, hit.faceNormal.y, hit.faceNormal.z);
+
+    // Cell painting mode: show cell grid overlay + exact cell highlight under cursor
+    if (
+      this.activeTool === 'paint' &&
+      this.paintMode === 'cell' &&
+      this.paintSubTool !== 'select_face' &&
+      this.paintSubTool !== 'fill'
+    ) {
+      this.hoverPrimaryGroup.visible = false;
+      this.hoverMirrorGroup.visible = false;
+      this.faceHoverPrimaryGroup.visible = false;
+      this.faceHoverMirrorGroup.visible = false;
+
+      this.updateCellGridOverlay(anchorBlock, hitFaceId);
+
+      const { cols, rows } = getFaceCellResolution(
+        anchorBlock,
+        hitFaceId,
+        this.cellGridCols,
+        this.cellGridRows,
+      );
+      const cellCoord = hit.cellCoord ?? { col: 0, row: 0 };
+      const cellColorHex =
+        this.paintSubTool === 'eraser'
+          ? 0xef4444
+          : this.paintSubTool === 'select_cell'
+            ? 0x38bdf8
+            : new THREE.Color(this.activeColor).getHex();
+
+      this.cellHoverFillMat.color.setHex(cellColorHex);
+      this.cellHoverEdgeMat.color.setHex(
+        this.paintSubTool === 'eraser' ? 0xfca5a5 : 0xffffff,
+      );
+      this.positionCellHoverGroup(
+        this.cellHoverPrimaryGroup,
+        anchorBlock,
+        hitFaceId,
+        cols,
+        rows,
+        cellCoord.col,
+        cellCoord.row,
+      );
+      this.cellHoverPrimaryGroup.visible = true;
+
+      if (this.symmetryX && this.paintSubTool !== 'select_cell') {
+        const mirrorFace = mirrorFaceIdAcrossX(hitFaceId);
+        const mc = mirrorCellCoordAcrossX(cellCoord.col, cellCoord.row, cols);
+        if (isCenteredOnSymmetryX(anchorBlock)) {
+          if (mirrorFace !== hitFaceId || mc.col !== cellCoord.col) {
+            const mRes = getFaceCellResolution(
+              anchorBlock,
+              mirrorFace,
+              this.cellGridCols,
+              this.cellGridRows,
+            );
+            const mCoord = mirrorCellCoordAcrossX(cellCoord.col, cellCoord.row, mRes.cols);
+            this.cellHoverMirrorFillMat.color.setHex(cellColorHex);
+            this.cellHoverMirrorEdgeMat.color.setHex(0xfcd34d);
+            this.positionCellHoverGroup(
+              this.cellHoverMirrorGroup,
+              anchorBlock,
+              mirrorFace,
+              mRes.cols,
+              mRes.rows,
+              Math.min(mRes.cols - 1, mCoord.col),
+              Math.min(mRes.rows - 1, mCoord.row),
+            );
+            this.cellHoverMirrorGroup.visible = true;
+          } else {
+            this.cellHoverMirrorGroup.visible = false;
+          }
+        } else {
+          const counter = findSymmetryCounterpart(this.blockMap, anchorBlock);
+          if (counter) {
+            const mRes = getFaceCellResolution(
+              counter,
+              mirrorFace,
+              this.cellGridCols,
+              this.cellGridRows,
+            );
+            const mCoord = mirrorCellCoordAcrossX(cellCoord.col, cellCoord.row, mRes.cols);
+            this.cellHoverMirrorFillMat.color.setHex(cellColorHex);
+            this.cellHoverMirrorEdgeMat.color.setHex(0xfcd34d);
+            this.positionCellHoverGroup(
+              this.cellHoverMirrorGroup,
+              counter,
+              mirrorFace,
+              mRes.cols,
+              mRes.rows,
+              Math.min(mRes.cols - 1, mCoord.col),
+              Math.min(mRes.rows - 1, mCoord.row),
+            );
+            this.cellHoverMirrorGroup.visible = true;
+          } else {
+            this.cellHoverMirrorGroup.visible = false;
+          }
+        }
+      } else {
+        this.cellHoverMirrorGroup.visible = false;
+      }
+      return;
+    }
+
+    this.cellHoverPrimaryGroup.visible = false;
+    this.cellHoverMirrorGroup.visible = false;
+    this.updateCellGridOverlay(
+      this.activeTool === 'paint' && this.paintMode === 'cell' ? anchorBlock : null,
+      this.activeTool === 'paint' && this.paintMode === 'cell' ? hitFaceId : null,
+    );
+
+    // Per-face hover highlight when painting faces, filling faces, selecting faces, or erasing face paint
     const showFaceOnlyHover =
       this.activeTool === 'paint' &&
       (this.paintSubTool === 'select_face' ||
         this.paintSubTool === 'eraser' ||
+        this.paintSubTool === 'fill' ||
         this.paintMode === 'face' ||
         this.paintMode === 'selection');
 
     if (showFaceOnlyHover) {
       this.hoverPrimaryGroup.visible = false;
       this.hoverMirrorGroup.visible = false;
-
-      const hitFaceId =
-        hit.faceId ??
-        normalToBlockFaceId(hit.faceNormal.x, hit.faceNormal.y, hit.faceNormal.z);
 
       const faceColorHex =
         this.paintSubTool === 'eraser'
@@ -3430,6 +3999,11 @@ export class VoxelViewportEngine {
       (firstSkel === null || isColliderHit || firstVoxel.distance <= firstSkel.distance + 0.05);
 
     if (useVoxel && firstVoxel?.face) {
+      const hitPoint: Vector3Tuple = {
+        x: firstVoxel.point.x,
+        y: firstVoxel.point.y,
+        z: firstVoxel.point.z,
+      };
       const directBlockId = firstVoxel.object.userData.blockId as string | undefined;
       if (directBlockId) {
         const localFaceId = normalToBlockFaceId(
@@ -3455,11 +4029,39 @@ export class VoxelViewportEngine {
         const cx = Math.floor(firstVoxel.point.x - nx * 0.05);
         const cy = Math.floor(firstVoxel.point.y - ny * 0.05);
         const cz = Math.floor(firstVoxel.point.z - nz * 0.05);
+
+        const blk = this.blockMap.get(directBlockId);
+        let faceUv: { u: number; v: number } | undefined;
+        let cellCoord: FaceCellCoord | null = null;
+        let cellResolution: { cols: number; rows: number } | null = null;
+        if (blk) {
+          const res = getFaceCellResolution(
+            blk,
+            localFaceId,
+            this.cellGridCols,
+            this.cellGridRows,
+          );
+          const mapped = computeFaceCellFromWorldPoint(
+            blk,
+            localFaceId,
+            hitPoint,
+            res.cols,
+            res.rows,
+          );
+          faceUv = { u: mapped.u, v: mapped.v };
+          cellCoord = { col: mapped.col, row: mapped.row };
+          cellResolution = { cols: res.cols, rows: res.rows };
+        }
+
         return {
           blockId: directBlockId,
           hitCell: { x: cx, y: cy, z: cz },
           faceNormal: { x: nx, y: ny, z: nz },
           faceId: localFaceId,
+          hitPoint,
+          faceUv,
+          cellCoord,
+          cellResolution,
           isGround: false,
           isSkeletonSurface: false,
         };
@@ -3477,11 +4079,37 @@ export class VoxelViewportEngine {
 
         const occ = this.occupancyIndex.get(cx, cy, cz);
         if (occ) {
+          const blk = this.blockMap.get(occ.blockId);
+          let faceUv: { u: number; v: number } | undefined;
+          let cellCoord: FaceCellCoord | null = null;
+          let cellResolution: { cols: number; rows: number } | null = null;
+          if (blk) {
+            const res = getFaceCellResolution(
+              blk,
+              localFaceId,
+              this.cellGridCols,
+              this.cellGridRows,
+            );
+            const mapped = computeFaceCellFromWorldPoint(
+              blk,
+              localFaceId,
+              hitPoint,
+              res.cols,
+              res.rows,
+            );
+            faceUv = { u: mapped.u, v: mapped.v };
+            cellCoord = { col: mapped.col, row: mapped.row };
+            cellResolution = { cols: res.cols, rows: res.rows };
+          }
           return {
             blockId: occ.blockId,
             hitCell: { x: cx, y: cy, z: cz },
             faceNormal: { x: nx, y: ny, z: nz },
             faceId: localFaceId,
+            hitPoint,
+            faceUv,
+            cellCoord,
+            cellResolution,
             isGround: false,
             isSkeletonSurface: false,
           };
@@ -3729,11 +4357,110 @@ export class VoxelViewportEngine {
     };
   }
 
+  private pushCellStrokeHit(hit: ViewportHitInfo | null) {
+    if (!hit || hit.isGround || !hit.blockId || !hit.faceId || !hit.cellCoord) return;
+    const target: FaceCellSelectionKey = {
+      blockId: hit.blockId,
+      face: hit.faceId,
+      col: hit.cellCoord.col,
+      row: hit.cellCoord.row,
+    };
+
+    const newlyAdded: FaceCellSelectionKey[] = [];
+    const enqueue = (item: FaceCellSelectionKey) => {
+      const k = faceCellSelectionKeyStr(item);
+      if (this.cellStrokeSeen.has(k)) return;
+      this.cellStrokeSeen.add(k);
+      this.cellStrokeCells.push(item);
+      newlyAdded.push(item);
+    };
+
+    // Interpolate Bresenham line when dragging rapidly across cells on the same face
+    const prev = this.cellStrokeLastCell;
+    if (prev && prev.blockId === target.blockId && prev.face === target.face) {
+      let c0 = prev.col;
+      let r0 = prev.row;
+      const c1 = target.col;
+      const r1 = target.row;
+      const dc = Math.abs(c1 - c0);
+      const dr = Math.abs(r1 - r0);
+      const sc = c0 < c1 ? 1 : -1;
+      const sr = r0 < r1 ? 1 : -1;
+      let err = dc - dr;
+      let guard = 0;
+      while (guard++ < 128) {
+        enqueue({ blockId: target.blockId, face: target.face, col: c0, row: r0 });
+        if (c0 === c1 && r0 === r1) break;
+        const e2 = 2 * err;
+        if (e2 > -dr) {
+          err -= dr;
+          c0 += sc;
+        }
+        if (e2 < dc) {
+          err += dc;
+          r0 += sr;
+        }
+      }
+    } else {
+      enqueue(target);
+    }
+
+    this.cellStrokeLastCell = target;
+    if (newlyAdded.length > 0) {
+      this.callbacks.onCellStrokeStep?.(this.cellStrokeSubTool, newlyAdded, {
+        shiftKey: this.cellStrokeShift,
+      });
+    }
+  }
+
+  private finishActiveCellStroke() {
+    if (!this.cellStrokeActive) return;
+    const subTool = this.cellStrokeSubTool;
+    const cells = [...this.cellStrokeCells];
+    const shiftKey = this.cellStrokeShift;
+    this.cellStrokeActive = false;
+    this.cellStrokeCells = [];
+    this.cellStrokeSeen.clear();
+    this.cellStrokeLastCell = null;
+    this.controls.enabled = true;
+    this.callbacks.onCellStrokeEnd?.(subTool, cells, { shiftKey });
+  }
+
   private onPointerDown = (e: PointerEvent) => {
     this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
 
     const gizmoActive =
       this.transformControls.dragging || this.transformControls.axis !== null;
+
+    // Direct cell-stroke drag painting / erasing / cell-selection on block surface
+    if (
+      e.button === 0 &&
+      !e.altKey &&
+      !gizmoActive &&
+      this.workspaceMode === 'sculpt' &&
+      this.activeTool === 'paint' &&
+      this.paintMode === 'cell' &&
+      (this.paintSubTool === 'brush' ||
+        this.paintSubTool === 'eraser' ||
+        this.paintSubTool === 'select_cell')
+    ) {
+      const hit = this.computeHit(e.clientX, e.clientY);
+      if (hit && !hit.isGround && hit.blockId && hit.faceId && hit.cellCoord) {
+        this.cellStrokeActive = true;
+        this.cellStrokeSubTool = this.paintSubTool;
+        this.cellStrokeShift = e.shiftKey;
+        this.cellStrokeCells = [];
+        this.cellStrokeSeen.clear();
+        this.cellStrokeLastCell = null;
+        this.controls.enabled = false;
+        this.currentHover = hit;
+        this.updateHoverVisuals();
+        this.callbacks.onHoverChange(hit);
+        this.pushCellStrokeHit(hit);
+        this.requestRender();
+        return;
+      }
+    }
 
     if (
       e.button === 0 &&
@@ -3759,6 +4486,16 @@ export class VoxelViewportEngine {
   };
 
   private onPointerMove = (e: PointerEvent) => {
+    if (this.cellStrokeActive) {
+      const hit = this.computeHit(e.clientX, e.clientY);
+      this.currentHover = hit;
+      this.updateHoverVisuals();
+      this.callbacks.onHoverChange(hit);
+      this.pushCellStrokeHit(hit);
+      this.requestRender();
+      return;
+    }
+
     if (this.marqueePending) {
       const dx = e.clientX - this.marqueeStart.x;
       const dy = e.clientY - this.marqueeStart.y;
@@ -3789,7 +4526,9 @@ export class VoxelViewportEngine {
     }
 
     const now = performance.now();
-    if (now - this.lastHoverTime < 28) return;
+    const minInterval =
+      this.activeTool === 'paint' && this.paintMode === 'cell' ? 14 : 28;
+    if (now - this.lastHoverTime < minInterval) return;
     this.lastHoverTime = now;
 
     const hit = this.computeHit(e.clientX, e.clientY);
@@ -3800,6 +4539,8 @@ export class VoxelViewportEngine {
         prev !== null &&
         (hit.blockId !== prev.blockId ||
           hit.faceId !== prev.faceId ||
+          hit.cellCoord?.col !== prev.cellCoord?.col ||
+          hit.cellCoord?.row !== prev.cellCoord?.row ||
           hit.skeletonComponentId !== prev.skeletonComponentId ||
           hit.isSkeletonSurface !== prev.isSkeletonSurface ||
           hit.hitCell.x !== prev.hitCell.x ||
@@ -3819,6 +4560,11 @@ export class VoxelViewportEngine {
   };
 
   private onPointerUp = (e: PointerEvent) => {
+    if (this.cellStrokeActive) {
+      this.finishActiveCellStroke();
+      return;
+    }
+
     if (this.marqueePending) {
       const wasDragging = this.marqueeDragging;
       const additive = this.marqueeAdditive || e.shiftKey;
@@ -3905,6 +4651,9 @@ export class VoxelViewportEngine {
   };
 
   private onPointerLeave = () => {
+    if (this.cellStrokeActive) {
+      this.finishActiveCellStroke();
+    }
     if (this.marqueePending) {
       this.marqueePending = false;
       this.marqueeDragging = false;
@@ -4058,6 +4807,11 @@ export class VoxelViewportEngine {
     this.clearGroupDisposing(this.anchorOverlayGroup);
     this.clearGroupDisposing(this.bindingOverlayGroup);
 
+    this.clearGroupDisposing(this.cellGridOverlayGroup);
+    for (const bundle of this.cellMaterialBundles.values()) {
+      bundle.dispose();
+    }
+    this.cellMaterialBundles.clear();
     for (const mat of this.materialCache.values()) {
       mat.dispose();
     }
@@ -4085,6 +4839,14 @@ export class VoxelViewportEngine {
     this.faceHoverMirrorEdgeMat.dispose();
     this.selectedFaceFillMat.dispose();
     this.selectedFaceEdgeMat.dispose();
+    this.cellGridLineMat.dispose();
+    this.cellGridMirrorLineMat.dispose();
+    this.cellHoverFillMat.dispose();
+    this.cellHoverEdgeMat.dispose();
+    this.cellHoverMirrorFillMat.dispose();
+    this.cellHoverMirrorEdgeMat.dispose();
+    this.selectedCellFillMat.dispose();
+    this.selectedCellEdgeMat.dispose();
     this.faceIndicatorMesh.geometry.dispose();
     (this.faceIndicatorMesh.material as THREE.Material).dispose();
     for (const markerGroup of [this.pivotMarkerGroup, this.cursor3dGroup]) {

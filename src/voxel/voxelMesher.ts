@@ -14,8 +14,14 @@ import {
   blockFacesMatch,
   decodeBatchKey,
   encodeBatchKey,
+  faceAppearanceEquals,
   resolveFaceAppearance,
 } from './facePaint';
+import {
+  computeCanonicalFaceUvFromLocalPoint,
+  encodeCellTextureMapId,
+  hasPaintedCellsOnFace,
+} from './faceCellPaint';
 
 export const CHUNK_SIZE = 16;
 
@@ -208,6 +214,7 @@ function appendFaceQuads(
   g: number,
   b: number,
   uvConfig?: FaceUvConfig,
+  useCanonicalCellUv = false,
 ): void {
   let uLen = 1;
   let vLen = 1;
@@ -339,7 +346,37 @@ function appendFaceQuads(
       batch.colors.push(r, g, b);
     }
 
-    if (uvConfig) {
+    if (useCanonicalCellUv) {
+      const cx = block.x + block.w / 2;
+      const cy = block.y + block.h / 2;
+      const cz = block.z + block.d / 2;
+      const uv0 = computeCanonicalFaceUvFromLocalPoint(block, face.faceId, {
+        x: p0[0] - cx,
+        y: p0[1] - cy,
+        z: p0[2] - cz,
+      });
+      const uv1 = computeCanonicalFaceUvFromLocalPoint(block, face.faceId, {
+        x: p1[0] - cx,
+        y: p1[1] - cy,
+        z: p1[2] - cz,
+      });
+      const uv2 = computeCanonicalFaceUvFromLocalPoint(block, face.faceId, {
+        x: p2[0] - cx,
+        y: p2[1] - cy,
+        z: p2[2] - cz,
+      });
+      const uv3 = computeCanonicalFaceUvFromLocalPoint(block, face.faceId, {
+        x: p3[0] - cx,
+        y: p3[1] - cy,
+        z: p3[2] - cz,
+      });
+      batch.uvs.push(
+        uv0.u, uv0.v,
+        uv1.u, uv1.v,
+        uv2.u, uv2.v,
+        uv3.u, uv3.v,
+      );
+    } else if (uvConfig) {
       const nu0 = u0 / uLen;
       const nu1 = u1 / uLen;
       const nv0 = v0 / vLen;
@@ -441,7 +478,11 @@ export function buildChunkGeometryBuffers(
   for (const block of chunkBlocks) {
     for (const face of FACES) {
       const resolved = resolveFaceAppearance(block, face.faceId, materials);
-      const batchKey = encodeBatchKey(resolved.materialId, resolved.textureMapId);
+      const useCellTexture = resolved.hasPaintedCells;
+      const effectiveTexId = useCellTexture
+        ? encodeCellTextureMapId(block.id, face.faceId)
+        : resolved.textureMapId;
+      const batchKey = encodeBatchKey(resolved.materialId, effectiveTexId);
 
       let batch = batchMap.get(batchKey);
       if (!batch) {
@@ -456,10 +497,15 @@ export function buildChunkGeometryBuffers(
         batchMap.set(batchKey, batch);
       }
 
-      _tempColor.set(resolved.color);
-      const cr = _tempColor.r;
-      const cg = _tempColor.g;
-      const cb = _tempColor.b;
+      let cr = 1;
+      let cg = 1;
+      let cb = 1;
+      if (!useCellTexture) {
+        _tempColor.set(resolved.color);
+        cr = _tempColor.r;
+        cg = _tempColor.g;
+        cb = _tempColor.b;
+      }
       const selfOpaque = resolved.opacity >= 0.999;
 
       appendFaceQuads(
@@ -474,6 +520,7 @@ export function buildChunkGeometryBuffers(
         cg,
         cb,
         resolved.uv,
+        useCellTexture,
       );
     }
   }
@@ -515,29 +562,90 @@ function blocksMatch(a: VoxelBlock, b: VoxelBlock): boolean {
   );
 }
 
+export interface CellTextureDirtyFace {
+  blockId: string;
+  face: BlockFaceId;
+}
+
+/**
+ * Checks whether the difference between prevBlk and nextBlk is STRICTLY inside already-cell-textured
+ * faces (meaning we can update those faces' GPU textures in-place with ZERO geometry rebuild).
+ */
+export function getCellTextureOnlyDiffFaces(
+  prevBlk: VoxelBlock,
+  nextBlk: VoxelBlock,
+): BlockFaceId[] | null {
+  if (
+    prevBlk.x !== nextBlk.x ||
+    prevBlk.y !== nextBlk.y ||
+    prevBlk.z !== nextBlk.z ||
+    prevBlk.w !== nextBlk.w ||
+    prevBlk.h !== nextBlk.h ||
+    prevBlk.d !== nextBlk.d ||
+    prevBlk.color !== nextBlk.color ||
+    prevBlk.materialId !== nextBlk.materialId ||
+    prevBlk.groupId !== nextBlk.groupId ||
+    prevBlk.layerId !== nextBlk.layerId ||
+    (prevBlk.baseBodyId ?? null) !== (nextBlk.baseBodyId ?? null) ||
+    !blockTransformsMatch(prevBlk.transform, nextBlk.transform)
+  ) {
+    return null;
+  }
+
+  const changedCellFaces: BlockFaceId[] = [];
+  for (const face of BLOCK_FACE_IDS) {
+    const pf = prevBlk.faces?.[face];
+    const nf = nextBlk.faces?.[face];
+    if (faceAppearanceEquals(pf, nf)) continue;
+
+    // Both before and after MUST already be cell-textured with the same base materialId
+    // so the existing mesh batch/material slot stays identical and only texture pixels update.
+    if (!hasPaintedCellsOnFace(pf) || !hasPaintedCellsOnFace(nf)) {
+      return null;
+    }
+    if ((pf?.materialId ?? prevBlk.materialId) !== (nf?.materialId ?? nextBlk.materialId)) {
+      return null;
+    }
+    changedCellFaces.push(face);
+  }
+  return changedCellFaces;
+}
+
 export function computeDirtyChunks(
   prevBlocks: BlockMap,
   nextBlocks: BlockMap,
   prevHiddenKey: string,
   nextHiddenKey: string,
   materialsChanged: boolean,
-): { fullRebuild: boolean; dirtyChunkKeys: Set<string> } {
+): {
+  fullRebuild: boolean;
+  dirtyChunkKeys: Set<string>;
+  cellTextureOnlyFaces: CellTextureDirtyFace[];
+} {
   if (materialsChanged || prevHiddenKey !== nextHiddenKey) {
     const allChunks = new Set<string>();
     for (const b of prevBlocks.values()) allChunks.add(blockOriginChunkKey(b));
     for (const b of nextBlocks.values()) allChunks.add(blockOriginChunkKey(b));
-    return { fullRebuild: true, dirtyChunkKeys: allChunks };
+    return { fullRebuild: true, dirtyChunkKeys: allChunks, cellTextureOnlyFaces: [] };
   }
 
   const dirty = new Set<string>();
+  const cellTextureOnlyFaces: CellTextureDirtyFace[] = [];
 
   for (const [id, prevBlk] of prevBlocks.entries()) {
     const nextBlk = nextBlocks.get(id);
     if (!nextBlk) {
       collectTouchedChunkKeys(prevBlk, dirty);
     } else if (!blocksMatch(prevBlk, nextBlk)) {
-      collectTouchedChunkKeys(prevBlk, dirty);
-      collectTouchedChunkKeys(nextBlk, dirty);
+      const cellOnly = getCellTextureOnlyDiffFaces(prevBlk, nextBlk);
+      if (cellOnly && cellOnly.length > 0) {
+        for (const face of cellOnly) {
+          cellTextureOnlyFaces.push({ blockId: id, face });
+        }
+      } else {
+        collectTouchedChunkKeys(prevBlk, dirty);
+        collectTouchedChunkKeys(nextBlk, dirty);
+      }
     }
   }
 
@@ -547,5 +655,5 @@ export function computeDirtyChunks(
     }
   }
 
-  return { fullRebuild: false, dirtyChunkKeys: dirty };
+  return { fullRebuild: false, dirtyChunkKeys: dirty, cellTextureOnlyFaces };
 }
