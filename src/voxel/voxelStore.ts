@@ -1,5 +1,8 @@
 import type {
+  BlockFaceId,
   BlockSize,
+  FaceAppearance,
+  FaceSelectionKey,
   LegacyVoxelData,
   ModelBounds,
   VoxelBlock,
@@ -18,6 +21,18 @@ import {
   isFreeTransformedBlockWithinBounds,
   normalizeBlockTransform,
 } from './blockTransform';
+import {
+  areFacesCompatibleForMerge,
+  blockFacesMatch,
+  clearBlockFaceAppearance,
+  cloneBlockFaces,
+  mergeBlockFaces,
+  mirrorBlockFacesAcrossX,
+  mirrorFaceIdAcrossX,
+  sanitizeBlockFaces,
+  setBlockFaceAppearance,
+  subdivideBlockFaces,
+} from './facePaint';
 import * as THREE from 'three';
 
 export const WORKSPACE_MIN_X = -32;
@@ -116,10 +131,16 @@ export function isCenteredOnSymmetryX(b: Pick<VoxelBlock, 'x' | 'w' | 'transform
 }
 
 export function mirrorBlockAcrossX(b: VoxelBlock): VoxelBlock {
+  const mirroredFaces = mirrorBlockFacesAcrossX(b.faces);
   const mirrored: VoxelBlock = {
     ...b,
     x: -(b.x + b.w),
   };
+  if (mirroredFaces) {
+    mirrored.faces = mirroredFaces;
+  } else {
+    delete mirrored.faces;
+  }
   if (b.transform) {
     mirrored.transform = {
       position: {
@@ -164,9 +185,11 @@ export function findSymmetryCounterpart(
 export function cloneBlockMap(map: BlockMap): BlockMap {
   const next: BlockMap = new Map();
   for (const [id, block] of map.entries()) {
+    const clonedFaces = cloneBlockFaces(block.faces);
     next.set(id, {
       ...block,
       ...(block.transform ? { transform: cloneBlockTransform(block.transform) } : {}),
+      ...(clonedFaces ? { faces: clonedFaces } : {}),
     });
   }
   return next;
@@ -184,6 +207,7 @@ export function createBlockMapFromList(
       d: typeof anyRaw.d === 'number' ? anyRaw.d : 1,
     });
     const normTransform = normalizeBlockTransform(anyRaw.transform);
+    const cleanFaces = sanitizeBlockFaces(anyRaw.faces);
     const block: VoxelBlock = {
       id: typeof anyRaw.id === 'string' && anyRaw.id.trim() ? anyRaw.id : generateBlockId(),
       x: Math.round(raw.x) || 0,
@@ -213,6 +237,10 @@ export function createBlockMapFromList(
       Number.isFinite(anyRaw.secondaryWeight)
         ? { secondaryWeight: Math.max(0, Math.min(1, anyRaw.secondaryWeight)) }
         : {}),
+      ...(cleanFaces ? { faces: cleanFaces } : {}),
+      ...(anyRaw.baseBodyId === null || typeof anyRaw.baseBodyId === 'string'
+        ? { baseBodyId: anyRaw.baseBodyId }
+        : {}),
     };
     if (hasBlockTransform(block)) {
       if (!isFreeTransformedBlockWithinBounds(block)) continue;
@@ -227,10 +255,14 @@ export function createBlockMapFromList(
 
 export function serializeBlockMap(map: BlockMap): VoxelBlock[] {
   return Array.from(map.values())
-    .map((b) => ({
-      ...b,
-      ...(b.transform ? { transform: cloneBlockTransform(b.transform) } : {}),
-    }))
+    .map((b) => {
+      const clonedFaces = cloneBlockFaces(b.faces);
+      return {
+        ...b,
+        ...(b.transform ? { transform: cloneBlockTransform(b.transform) } : {}),
+        ...(clonedFaces ? { faces: clonedFaces } : {}),
+      };
+    })
     .sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x || a.id.localeCompare(b.id));
 }
 
@@ -453,6 +485,108 @@ export function applyPaintBlocks(
     nextMap: affectedIds.length > 0 ? nextMap : map,
     changed: affectedIds.length > 0,
     affectedIds,
+  };
+}
+
+export function applyPaintFaces(
+  map: BlockMap,
+  targets: FaceSelectionKey[],
+  patch: FaceAppearance,
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  const cleanPatch: FaceAppearance = {
+    ...(patch.color !== undefined ? { color: normalizeHexColor(patch.color) } : {}),
+    ...(patch.materialId !== undefined ? { materialId: patch.materialId } : {}),
+    ...(patch.textureMapId !== undefined ? { textureMapId: patch.textureMapId } : {}),
+    ...(patch.uv !== undefined ? { uv: patch.uv } : {}),
+  };
+
+  const nextMap = cloneBlockMap(map);
+  const affectedSet = new Set<string>();
+
+  const applyToTarget = (blockId: string, face: BlockFaceId) => {
+    const cur = nextMap.get(blockId);
+    if (!cur) return;
+    if (cur.groupId && lockedGroups?.has(cur.groupId)) return;
+    const updated = setBlockFaceAppearance(cur, face, cleanPatch);
+    if (!blockFacesMatch(cur.faces, updated.faces)) {
+      nextMap.set(blockId, updated);
+      affectedSet.add(blockId);
+    }
+  };
+
+  for (const target of targets) {
+    const blk = nextMap.get(target.blockId);
+    if (!blk) continue;
+    applyToTarget(blk.id, target.face);
+
+    if (symmetryX) {
+      const mirrorFace = mirrorFaceIdAcrossX(target.face);
+      if (isCenteredOnSymmetryX(blk)) {
+        if (mirrorFace !== target.face) {
+          applyToTarget(blk.id, mirrorFace);
+        }
+      } else {
+        const counter = findSymmetryCounterpart(nextMap, blk);
+        if (counter) {
+          applyToTarget(counter.id, mirrorFace);
+        }
+      }
+    }
+  }
+
+  return {
+    nextMap: affectedSet.size > 0 ? nextMap : map,
+    changed: affectedSet.size > 0,
+    affectedIds: Array.from(affectedSet),
+  };
+}
+
+export function applyEraseFaceOverrides(
+  map: BlockMap,
+  targets: FaceSelectionKey[],
+  symmetryX: boolean,
+  lockedGroups?: Set<string>,
+): BlockMutationResult {
+  const nextMap = cloneBlockMap(map);
+  const affectedSet = new Set<string>();
+
+  const eraseFromTarget = (blockId: string, face: BlockFaceId) => {
+    const cur = nextMap.get(blockId);
+    if (!cur || !cur.faces?.[face]) return;
+    if (cur.groupId && lockedGroups?.has(cur.groupId)) return;
+    const updated = clearBlockFaceAppearance(cur, face);
+    if (!blockFacesMatch(cur.faces, updated.faces)) {
+      nextMap.set(blockId, updated);
+      affectedSet.add(blockId);
+    }
+  };
+
+  for (const target of targets) {
+    const blk = nextMap.get(target.blockId);
+    if (!blk) continue;
+    eraseFromTarget(blk.id, target.face);
+
+    if (symmetryX) {
+      const mirrorFace = mirrorFaceIdAcrossX(target.face);
+      if (isCenteredOnSymmetryX(blk)) {
+        if (mirrorFace !== target.face) {
+          eraseFromTarget(blk.id, mirrorFace);
+        }
+      } else {
+        const counter = findSymmetryCounterpart(nextMap, blk);
+        if (counter) {
+          eraseFromTarget(counter.id, mirrorFace);
+        }
+      }
+    }
+  }
+
+  return {
+    nextMap: affectedSet.size > 0 ? nextMap : map,
+    changed: affectedSet.size > 0,
+    affectedIds: Array.from(affectedSet),
   };
 }
 
@@ -713,11 +847,14 @@ export function subdivideBlocks(
     const parentBaseCenter = new THREE.Vector3(b.x + b.w / 2, b.y + b.h / 2, b.z + b.d / 2);
 
     let curY = b.y;
-    for (const sh of ys) {
+    for (let iy = 0; iy < ys.length; iy++) {
+      const sh = ys[iy];
       let curZ = b.z;
-      for (const sd of zs) {
+      for (let iz = 0; iz < zs.length; iz++) {
+        const sd = zs[iz];
         let curX = b.x;
-        for (const sw of xs) {
+        for (let ix = 0; ix < xs.length; ix++) {
+          const sw = xs[ix];
           let subTransform = undefined;
           if (parentWorldCenter && parentQuat && parentScale && b.transform) {
             const subBaseCenter = new THREE.Vector3(curX + sw / 2, curY + sh / 2, curZ + sd / 2);
@@ -733,6 +870,16 @@ export function subdivideBlocks(
               scale: { ...b.transform.scale },
             });
           }
+
+          const subFaces = subdivideBlockFaces(
+            b,
+            ix,
+            iy,
+            iz,
+            xs.length,
+            ys.length,
+            zs.length,
+          );
 
           const sub: VoxelBlock = {
             id: generateBlockId(),
@@ -756,6 +903,8 @@ export function subdivideBlocks(
             ...(b.secondaryWeight !== undefined
               ? { secondaryWeight: b.secondaryWeight }
               : {}),
+            ...(subFaces ? { faces: subFaces } : {}),
+            ...(b.baseBodyId !== undefined ? { baseBodyId: b.baseBodyId } : {}),
           };
           nextMap.set(sub.id, sub);
           createdIds.push(sub.id);
@@ -781,7 +930,29 @@ function bindingKeyPart(val: string | null | undefined): string {
   return val;
 }
 
-function tryMergePair(a: VoxelBlock, b: VoxelBlock): VoxelBlock | null {
+function buildMergedBlock(
+  neg: VoxelBlock,
+  pos: VoxelBlock,
+  axis: 'x' | 'y' | 'z',
+  dims: Partial<Pick<VoxelBlock, 'w' | 'h' | 'd'>>,
+): VoxelBlock {
+  const mergedFaces = mergeBlockFaces(neg, pos, axis);
+  const next: VoxelBlock = {
+    ...neg,
+    ...dims,
+    ...(neg.baseBodyId !== undefined || pos.baseBodyId !== undefined
+      ? { baseBodyId: neg.baseBodyId ?? pos.baseBodyId }
+      : {}),
+  };
+  if (mergedFaces) {
+    next.faces = mergedFaces;
+  } else {
+    delete next.faces;
+  }
+  return next;
+}
+
+export function tryMergePair(a: VoxelBlock, b: VoxelBlock): VoxelBlock | null {
   if (
     a.color !== b.color ||
     a.materialId !== b.materialId ||
@@ -804,11 +975,11 @@ function tryMergePair(a: VoxelBlock, b: VoxelBlock): VoxelBlock | null {
     a.d === b.d &&
     a.w + b.w <= MAX_BLOCK_DIM
   ) {
-    if (a.x + a.w === b.x) {
-      return { ...a, w: a.w + b.w };
+    if (a.x + a.w === b.x && areFacesCompatibleForMerge(a, b, 'x')) {
+      return buildMergedBlock(a, b, 'x', { w: a.w + b.w });
     }
-    if (b.x + b.w === a.x) {
-      return { ...b, w: a.w + b.w };
+    if (b.x + b.w === a.x && areFacesCompatibleForMerge(b, a, 'x')) {
+      return buildMergedBlock(b, a, 'x', { w: a.w + b.w });
     }
   }
 
@@ -820,11 +991,11 @@ function tryMergePair(a: VoxelBlock, b: VoxelBlock): VoxelBlock | null {
     a.d === b.d &&
     a.h + b.h <= MAX_BLOCK_DIM
   ) {
-    if (a.y + a.h === b.y) {
-      return { ...a, h: a.h + b.h };
+    if (a.y + a.h === b.y && areFacesCompatibleForMerge(a, b, 'y')) {
+      return buildMergedBlock(a, b, 'y', { h: a.h + b.h });
     }
-    if (b.y + b.h === a.y) {
-      return { ...b, h: a.h + b.h };
+    if (b.y + b.h === a.y && areFacesCompatibleForMerge(b, a, 'y')) {
+      return buildMergedBlock(b, a, 'y', { h: a.h + b.h });
     }
   }
 
@@ -836,11 +1007,11 @@ function tryMergePair(a: VoxelBlock, b: VoxelBlock): VoxelBlock | null {
     a.h === b.h &&
     a.d + b.d <= MAX_BLOCK_DIM
   ) {
-    if (a.z + a.d === b.z) {
-      return { ...a, d: a.d + b.d };
+    if (a.z + a.d === b.z && areFacesCompatibleForMerge(a, b, 'z')) {
+      return buildMergedBlock(a, b, 'z', { d: a.d + b.d });
     }
-    if (b.z + b.d === a.z) {
-      return { ...b, d: a.d + b.d };
+    if (b.z + b.d === a.z && areFacesCompatibleForMerge(b, a, 'z')) {
+      return buildMergedBlock(b, a, 'z', { d: a.d + b.d });
     }
   }
 
@@ -960,15 +1131,19 @@ export function duplicateBlocks(
   ];
 
   for (const offset of candidateOffsets) {
-    const copies = sources.map((b) => ({
-      ...b,
-      id: generateBlockId(),
-      x: b.x + offset.x,
-      y: b.y + offset.y,
-      z: b.z + offset.z,
-      ...(groupOverride !== undefined ? { groupId: groupOverride } : {}),
-      ...(b.transform ? { transform: cloneBlockTransform(b.transform) } : {}),
-    }));
+    const copies = sources.map((b) => {
+      const clonedFaces = cloneBlockFaces(b.faces);
+      return {
+        ...b,
+        id: generateBlockId(),
+        x: b.x + offset.x,
+        y: b.y + offset.y,
+        z: b.z + offset.z,
+        ...(groupOverride !== undefined ? { groupId: groupOverride } : {}),
+        ...(b.transform ? { transform: cloneBlockTransform(b.transform) } : {}),
+        ...(clonedFaces ? { faces: clonedFaces } : {}),
+      };
+    });
 
     const valid = copies.every((c) =>
       hasBlockTransform(c)
@@ -1069,6 +1244,11 @@ export function countUniqueColors(map: BlockMap): number {
   const colors = new Set<string>();
   for (const b of map.values()) {
     colors.add(b.color);
+    if (b.faces) {
+      for (const face of Object.values(b.faces)) {
+        if (face?.color) colors.add(face.color);
+      }
+    }
   }
   return colors.size;
 }

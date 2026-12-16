@@ -1,20 +1,35 @@
 import * as THREE from 'three';
-import type { MfsMaterial, VoxelBlock } from '../types/voxel';
+import type {
+  BlockFaceId,
+  FaceUvConfig,
+  MfsMaterial,
+  VoxelBlock,
+} from '../types/voxel';
 import { getMaterialById } from '../materials/materials';
+import { applyUvTransform } from '../materials/textures';
 import type { BlockMap } from './voxelStore';
 import { blockTransformsMatch, hasBlockTransform } from './blockTransform';
+import {
+  BLOCK_FACE_IDS,
+  blockFacesMatch,
+  decodeBatchKey,
+  encodeBatchKey,
+  resolveFaceAppearance,
+} from './facePaint';
 
 export const CHUNK_SIZE = 16;
 
 export interface CellOccupant {
   blockId: string;
   opaque: boolean;
+  faceOpaque?: Record<BlockFaceId, boolean>;
   materialId: string;
   color: string;
 }
 
 export interface MaterialBatchBuffers {
   materialId: string;
+  textureMapId: string | null;
   positions: Float32Array;
   normals: Float32Array;
   uvs: Float32Array;
@@ -79,9 +94,35 @@ export class SpatialOccupancyIndex {
       if (block.layerId && hiddenLayers?.has(block.layerId)) continue;
 
       const mat = getMaterialById(materials, block.materialId);
+      const baseOpaque = mat.opacity >= 0.999;
+
+      let faceOpaque: Record<BlockFaceId, boolean> | undefined;
+      if (block.faces) {
+        let allEqual = true;
+        const map: Record<BlockFaceId, boolean> = {
+          px: baseOpaque,
+          nx: baseOpaque,
+          py: baseOpaque,
+          ny: baseOpaque,
+          pz: baseOpaque,
+          nz: baseOpaque,
+        };
+        for (const f of BLOCK_FACE_IDS) {
+          const resolved = resolveFaceAppearance(block, f, materials);
+          map[f] = resolved.opacity >= 0.999;
+          if (map[f] !== baseOpaque) {
+            allEqual = false;
+          }
+        }
+        if (!allEqual) {
+          faceOpaque = map;
+        }
+      }
+
       const occupant: CellOccupant = {
         blockId: block.id,
-        opaque: mat.opacity >= 0.999,
+        opaque: faceOpaque ? false : baseOpaque,
+        ...(faceOpaque ? { faceOpaque } : {}),
         materialId: mat.id,
         color: block.color,
       };
@@ -102,6 +143,8 @@ export class SpatialOccupancyIndex {
 }
 
 interface FaceDef {
+  faceId: BlockFaceId;
+  oppositeFaceId: BlockFaceId;
   axis: 'x' | 'y' | 'z';
   dir: 1 | -1;
   nx: number;
@@ -110,12 +153,12 @@ interface FaceDef {
 }
 
 const FACES: FaceDef[] = [
-  { axis: 'x', dir: 1, nx: 1, ny: 0, nz: 0 },
-  { axis: 'x', dir: -1, nx: -1, ny: 0, nz: 0 },
-  { axis: 'y', dir: 1, nx: 0, ny: 1, nz: 0 },
-  { axis: 'y', dir: -1, nx: 0, ny: -1, nz: 0 },
-  { axis: 'z', dir: 1, nx: 0, ny: 0, nz: 1 },
-  { axis: 'z', dir: -1, nx: 0, ny: 0, nz: -1 },
+  { faceId: 'px', oppositeFaceId: 'nx', axis: 'x', dir: 1, nx: 1, ny: 0, nz: 0 },
+  { faceId: 'nx', oppositeFaceId: 'px', axis: 'x', dir: -1, nx: -1, ny: 0, nz: 0 },
+  { faceId: 'py', oppositeFaceId: 'ny', axis: 'y', dir: 1, nx: 0, ny: 1, nz: 0 },
+  { faceId: 'ny', oppositeFaceId: 'py', axis: 'y', dir: -1, nx: 0, ny: -1, nz: 0 },
+  { faceId: 'pz', oppositeFaceId: 'nz', axis: 'z', dir: 1, nx: 0, ny: 0, nz: 1 },
+  { faceId: 'nz', oppositeFaceId: 'pz', axis: 'z', dir: -1, nx: 0, ny: 0, nz: -1 },
 ];
 
 interface MutableBatch {
@@ -132,12 +175,22 @@ const _tempColor = new THREE.Color();
 function shouldCullFaceUnit(
   self: VoxelBlock,
   selfOpaque: boolean,
+  selfMaterialId: string,
+  selfColor: string,
+  oppositeFaceId: BlockFaceId,
   neighbor: CellOccupant | undefined,
 ): boolean {
   if (!neighbor) return false;
   if (neighbor.blockId === self.id) return true;
-  if (neighbor.opaque) return true;
-  if (!selfOpaque && neighbor.materialId === self.materialId && neighbor.color === self.color) {
+  const neighborFaceOpaque = neighbor.faceOpaque
+    ? neighbor.faceOpaque[oppositeFaceId]
+    : neighbor.opaque;
+  if (neighborFaceOpaque) return true;
+  if (
+    !selfOpaque &&
+    neighbor.materialId === selfMaterialId &&
+    neighbor.color === selfColor
+  ) {
     return true;
   }
   return false;
@@ -147,11 +200,14 @@ function appendFaceQuads(
   batch: MutableBatch,
   block: VoxelBlock,
   selfOpaque: boolean,
+  selfMaterialId: string,
+  selfColor: string,
   occupancy: SpatialOccupancyIndex,
   face: FaceDef,
   r: number,
   g: number,
   b: number,
+  uvConfig?: FaceUvConfig,
 ): void {
   let uLen = 1;
   let vLen = 1;
@@ -190,7 +246,16 @@ function appendFaceQuads(
       }
 
       const neighbor = occupancy.get(qx, qy, qz);
-      if (!shouldCullFaceUnit(block, selfOpaque, neighbor)) {
+      if (
+        !shouldCullFaceUnit(
+          block,
+          selfOpaque,
+          selfMaterialId,
+          selfColor,
+          face.oppositeFaceId,
+          neighbor,
+        )
+      ) {
         mask[v * uLen + u] = 1;
         visibleCount++;
       }
@@ -204,7 +269,6 @@ function appendFaceQuads(
     const u1 = u0 + w;
     const v1 = v0 + h;
 
-    // 4 vertices in counter-clockwise winding order looking against normal
     let p0: [number, number, number];
     let p1: [number, number, number];
     let p2: [number, number, number];
@@ -217,13 +281,11 @@ function appendFaceQuads(
       const z0 = block.z + u0;
       const z1 = block.z + u1;
       if (face.dir > 0) {
-        // +X normal: look from +X -> Z goes left, Y goes up
         p0 = [px, y0, z1];
         p1 = [px, y0, z0];
         p2 = [px, y1, z0];
         p3 = [px, y1, z1];
       } else {
-        // -X normal
         p0 = [px, y0, z0];
         p1 = [px, y0, z1];
         p2 = [px, y1, z1];
@@ -236,13 +298,11 @@ function appendFaceQuads(
       const z0 = block.z + v0;
       const z1 = block.z + v1;
       if (face.dir > 0) {
-        // +Y normal
         p0 = [x0, py, z1];
         p1 = [x1, py, z1];
         p2 = [x1, py, z0];
         p3 = [x0, py, z0];
       } else {
-        // -Y normal
         p0 = [x0, py, z0];
         p1 = [x1, py, z0];
         p2 = [x1, py, z1];
@@ -255,13 +315,11 @@ function appendFaceQuads(
       const y0 = block.y + v0;
       const y1 = block.y + v1;
       if (face.dir > 0) {
-        // +Z normal
         p0 = [x0, y0, pz];
         p1 = [x1, y0, pz];
         p2 = [x1, y1, pz];
         p3 = [x0, y1, pz];
       } else {
-        // -Z normal
         p0 = [x1, y0, pz];
         p1 = [x0, y0, pz];
         p2 = [x0, y1, pz];
@@ -281,12 +339,29 @@ function appendFaceQuads(
       batch.colors.push(r, g, b);
     }
 
-    // World-space aligned unit UVs so subdivision/merging preserves identical visuals
-    const uvU0 = (face.axis === 'x' ? block.z : block.x) + u0;
-    const uvU1 = uvU0 + w;
-    const uvV0 = (face.axis === 'y' ? block.z : block.y) + v0;
-    const uvV1 = uvV0 + h;
-    batch.uvs.push(uvU0, uvV0, uvU1, uvV0, uvU1, uvV1, uvU0, uvV1);
+    if (uvConfig) {
+      const nu0 = u0 / uLen;
+      const nu1 = u1 / uLen;
+      const nv0 = v0 / vLen;
+      const nv1 = v1 / vLen;
+      const [t0u, t0v] = applyUvTransform(nu0, nv0, uvConfig);
+      const [t1u, t1v] = applyUvTransform(nu1, nv0, uvConfig);
+      const [t2u, t2v] = applyUvTransform(nu1, nv1, uvConfig);
+      const [t3u, t3v] = applyUvTransform(nu0, nv1, uvConfig);
+      batch.uvs.push(
+        t0u * uLen, t0v * vLen,
+        t1u * uLen, t1v * vLen,
+        t2u * uLen, t2v * vLen,
+        t3u * uLen, t3v * vLen,
+      );
+    } else {
+      // World-space aligned unit UVs so subdivision/merging preserves identical visuals
+      const uvU0 = (face.axis === 'x' ? block.z : block.x) + u0;
+      const uvU1 = uvU0 + w;
+      const uvV0 = (face.axis === 'y' ? block.z : block.y) + v0;
+      const uvV1 = uvV0 + h;
+      batch.uvs.push(uvU0, uvV0, uvU1, uvV0, uvU1, uvV1, uvU0, uvV1);
+    }
 
     batch.indices.push(
       baseVertex,
@@ -304,7 +379,6 @@ function appendFaceQuads(
     return;
   }
 
-  // 2D greedy rectangle merge across exposed face mask
   for (let v = 0; v < vLen; v++) {
     for (let u = 0; u < uLen; u++) {
       if (mask[v * uLen + u] === 0) continue;
@@ -365,37 +439,52 @@ export function buildChunkGeometryBuffers(
   const batchMap = new Map<string, MutableBatch>();
 
   for (const block of chunkBlocks) {
-    const mat = getMaterialById(materials, block.materialId);
-    const selfOpaque = mat.opacity >= 0.999;
-
-    let batch = batchMap.get(mat.id);
-    if (!batch) {
-      batch = {
-        positions: [],
-        normals: [],
-        uvs: [],
-        colors: [],
-        indices: [],
-        vertexCount: 0,
-      };
-      batchMap.set(mat.id, batch);
-    }
-
-    _tempColor.set(block.color);
-    const cr = _tempColor.r;
-    const cg = _tempColor.g;
-    const cb = _tempColor.b;
-
     for (const face of FACES) {
-      appendFaceQuads(batch, block, selfOpaque, occupancy, face, cr, cg, cb);
+      const resolved = resolveFaceAppearance(block, face.faceId, materials);
+      const batchKey = encodeBatchKey(resolved.materialId, resolved.textureMapId);
+
+      let batch = batchMap.get(batchKey);
+      if (!batch) {
+        batch = {
+          positions: [],
+          normals: [],
+          uvs: [],
+          colors: [],
+          indices: [],
+          vertexCount: 0,
+        };
+        batchMap.set(batchKey, batch);
+      }
+
+      _tempColor.set(resolved.color);
+      const cr = _tempColor.r;
+      const cg = _tempColor.g;
+      const cb = _tempColor.b;
+      const selfOpaque = resolved.opacity >= 0.999;
+
+      appendFaceQuads(
+        batch,
+        block,
+        selfOpaque,
+        resolved.materialId,
+        resolved.color,
+        occupancy,
+        face,
+        cr,
+        cg,
+        cb,
+        resolved.uv,
+      );
     }
   }
 
   const batches: MaterialBatchBuffers[] = [];
-  for (const [materialId, b] of batchMap.entries()) {
+  for (const [batchKey, b] of batchMap.entries()) {
     if (b.indices.length === 0) continue;
+    const { materialId, textureMapId } = decodeBatchKey(batchKey);
     batches.push({
       materialId,
+      textureMapId,
       positions: new Float32Array(b.positions),
       normals: new Float32Array(b.normals),
       uvs: new Float32Array(b.uvs),
@@ -420,7 +509,9 @@ function blocksMatch(a: VoxelBlock, b: VoxelBlock): boolean {
     a.materialId === b.materialId &&
     a.groupId === b.groupId &&
     a.layerId === b.layerId &&
-    blockTransformsMatch(a.transform, b.transform)
+    (a.baseBodyId ?? null) === (b.baseBodyId ?? null) &&
+    blockTransformsMatch(a.transform, b.transform) &&
+    blockFacesMatch(a.faces, b.faces)
   );
 }
 

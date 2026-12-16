@@ -1,6 +1,8 @@
 import type {
   EntityComponent,
+  FaceSelectionKey,
   MfsAnchorPoint,
+  MfsBaseBodyRecord,
   MfsGroup,
   MfsLayer,
   MfsMaterial,
@@ -12,6 +14,7 @@ import {
   type BlockMap,
 } from '../voxel/voxelStore';
 import { cloneAnchorPoint, cloneComponent } from '../entity/componentSystem';
+import { normalizeFaceSelectionKeys } from '../voxel/facePaint';
 
 export interface HistorySnapshot {
   blocks: VoxelBlock[];
@@ -19,8 +22,10 @@ export interface HistorySnapshot {
   layers: MfsLayer[];
   materials: MfsMaterial[];
   selectedIds: string[];
+  selectedFaces: FaceSelectionKey[];
   components: EntityComponent[];
   anchors: MfsAnchorPoint[];
+  baseBodies: MfsBaseBodyRecord[];
 }
 
 export interface EditorHistory {
@@ -38,6 +43,8 @@ export function createSnapshot(
   selectedIds: string[],
   components: EntityComponent[] = [],
   anchors: MfsAnchorPoint[] = [],
+  selectedFaces: FaceSelectionKey[] = [],
+  baseBodies: MfsBaseBodyRecord[] = [],
 ): HistorySnapshot {
   return {
     blocks: serializeBlockMap(map),
@@ -45,8 +52,10 @@ export function createSnapshot(
     layers: layers.map((l) => ({ ...l })),
     materials: materials.map((m) => ({ ...m })),
     selectedIds: [...selectedIds],
+    selectedFaces: normalizeFaceSelectionKeys(selectedFaces),
     components: components.map(cloneComponent),
     anchors: anchors.map(cloneAnchorPoint),
+    baseBodies: baseBodies.map((b) => ({ ...b })),
   };
 }
 
@@ -59,6 +68,8 @@ export function createHistory(
   maxEntries = 100,
   initialComponents: EntityComponent[] = [],
   initialAnchors: MfsAnchorPoint[] = [],
+  initialSelectedFaces: FaceSelectionKey[] = [],
+  initialBaseBodies: MfsBaseBodyRecord[] = [],
 ): EditorHistory {
   return {
     past: [],
@@ -70,6 +81,8 @@ export function createHistory(
       initialSelectedIds,
       initialComponents,
       initialAnchors,
+      initialSelectedFaces,
+      initialBaseBodies,
     ),
     future: [],
     maxEntries,
@@ -85,6 +98,8 @@ export function pushHistory(
   nextSelectedIds: string[],
   nextComponents: EntityComponent[] = history.present.components,
   nextAnchors: MfsAnchorPoint[] = history.present.anchors,
+  nextSelectedFaces: FaceSelectionKey[] = history.present.selectedFaces,
+  nextBaseBodies: MfsBaseBodyRecord[] = history.present.baseBodies,
 ): EditorHistory {
   const nextSnapshot = createSnapshot(
     nextMap,
@@ -94,6 +109,8 @@ export function pushHistory(
     nextSelectedIds,
     nextComponents,
     nextAnchors,
+    nextSelectedFaces,
+    nextBaseBodies,
   );
   const nextPast = [...history.past, history.present];
   if (nextPast.length > history.maxEntries) {
@@ -114,8 +131,10 @@ export interface HistoryRestoreResult {
   layers: MfsLayer[];
   materials: MfsMaterial[];
   selectedIds: string[];
+  selectedFaces: FaceSelectionKey[];
   components: EntityComponent[];
   anchors: MfsAnchorPoint[];
+  baseBodies: MfsBaseBodyRecord[];
   didChange: boolean;
 }
 
@@ -126,8 +145,10 @@ function hydrateSnapshot(snap: HistorySnapshot): Omit<HistoryRestoreResult, 'his
     layers: snap.layers.map((l) => ({ ...l })),
     materials: snap.materials.map((m) => ({ ...m })),
     selectedIds: [...snap.selectedIds],
+    selectedFaces: normalizeFaceSelectionKeys(snap.selectedFaces ?? []),
     components: snap.components.map(cloneComponent),
     anchors: snap.anchors.map(cloneAnchorPoint),
+    baseBodies: (snap.baseBodies ?? []).map((b) => ({ ...b })),
   };
 }
 

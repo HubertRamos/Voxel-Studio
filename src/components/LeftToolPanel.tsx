@@ -1,26 +1,59 @@
 import React, { useState } from 'react';
 import {
   BoxSelect,
+  ClipboardCopy,
+  ClipboardPaste,
   Combine,
   Copy,
   Eraser,
   FlipHorizontal2,
   Grid2x2,
+  MousePointerClick,
   Move,
+  PaintBucket,
   Paintbrush,
   Pipette,
   Plus,
   PlusSquare,
+  RotateCcw,
   Scaling,
   SplitSquareHorizontal,
 } from 'lucide-react';
-import type { BlockSize, MfsMaterial, ToolId } from '../types/voxel';
+import type {
+  BlockSize,
+  FaceUvConfig,
+  MfsMaterial,
+  PaintMode,
+  PaintSubTool,
+  ToolId,
+} from '../types/voxel';
 import { getMaterialById, PRESET_PALETTE } from '../materials/materials';
+import {
+  DEFAULT_FACE_UV,
+  PROCEDURAL_TEXTURE_PRESETS,
+} from '../materials/textures';
 import { formatCm, MAX_BLOCK_DIM, type FaceSnapMode } from '../voxel/voxelStore';
 
 interface LeftToolPanelProps {
   activeTool: ToolId;
   onSelectTool: (tool: ToolId) => void;
+  paintMode: PaintMode;
+  onPaintModeChange: (mode: PaintMode) => void;
+  paintSubTool: PaintSubTool;
+  onPaintSubToolChange: (sub: PaintSubTool) => void;
+  activeTextureMapId: string;
+  onSelectTextureMapId: (id: string) => void;
+  activeFaceUv: FaceUvConfig;
+  onActiveFaceUvChange: (uv: FaceUvConfig) => void;
+  selectedFacesCount: number;
+  selectedBlocksCount: number;
+  hasCopiedFaceAppearance: boolean;
+  onPaintSelectedFaces: () => void;
+  onEraseSelectedFacesPaint: () => void;
+  onCopyFaceProperties: () => void;
+  onPasteFaceProperties: () => void;
+  onSelectAllFacesOfSelectedBlocks: () => void;
+  onClearFaceSelection: () => void;
   buildSize: BlockSize;
   onBuildSizeChange: (next: Partial<BlockSize>) => void;
   snapMode: FaceSnapMode;
@@ -69,14 +102,14 @@ const TOOLS: Array<{
     id: 'paint',
     label: 'Pintar',
     shortcut: 'P',
-    description: 'Aplicar cor e material ativos ao bloco',
+    description: 'Pintar por face individual, por bloco ou por faces selecionadas (Shift+Clique seleciona faces)',
     icon: Paintbrush,
   },
   {
     id: 'eyedropper',
     label: 'Conta-gotas',
     shortcut: 'I',
-    description: 'Capturar cor e material de um bloco existente',
+    description: 'Capturar cor, material e textura da face clicada',
     icon: Pipette,
   },
   {
@@ -134,6 +167,23 @@ const SIZE_PRESETS: Array<{ label: string; size: BlockSize }> = [
 export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
   activeTool,
   onSelectTool,
+  paintMode,
+  onPaintModeChange,
+  paintSubTool,
+  onPaintSubToolChange,
+  activeTextureMapId,
+  onSelectTextureMapId,
+  activeFaceUv,
+  onActiveFaceUvChange,
+  selectedFacesCount,
+  selectedBlocksCount,
+  hasCopiedFaceAppearance,
+  onPaintSelectedFaces,
+  onEraseSelectedFacesPaint,
+  onCopyFaceProperties,
+  onPasteFaceProperties,
+  onSelectAllFacesOfSelectedBlocks,
+  onClearFaceSelection,
   buildSize,
   onBuildSizeChange,
   snapMode,
@@ -151,6 +201,7 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
 }) => {
   const [newMatName, setNewMatName] = useState('');
   const [showNewMatForm, setShowNewMatForm] = useState(false);
+  const [showUvControls, setShowUvControls] = useState(false);
 
   const activeMaterial = getMaterialById(materials, activeMaterialId);
 
@@ -194,6 +245,288 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
           })}
         </div>
       </section>
+
+      {/* Per-Face Painting Controls (shown when Paint tool is active or faces are selected) */}
+      {(activeTool === 'paint' || selectedFacesCount > 0) && (
+        <section
+          data-testid="face-paint-panel"
+          className="p-2.5 border-b border-[#252b38] bg-[#12161e] flex flex-col gap-2"
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="text-[11px] font-semibold text-cyan-300">
+              Pintura por Face
+            </h2>
+            {selectedFacesCount > 0 && (
+              <span className="font-mono-tabular text-[10px] text-cyan-200 bg-cyan-500/15 border border-cyan-500/35 rounded px-1.5 py-0.5">
+                {selectedFacesCount} face(s)
+              </span>
+            )}
+          </div>
+
+          {/* Paint Mode: Face / Block / Selection */}
+          <div className="grid grid-cols-3 rounded border border-[#2a3140] overflow-hidden text-[11px]">
+            {(
+              [
+                { id: 'face', label: 'Por Face' },
+                { id: 'block', label: 'Por Bloco' },
+                { id: 'selection', label: 'Seleção' },
+              ] as const
+            ).map((mode) => (
+              <button
+                key={mode.id}
+                type="button"
+                data-testid={`paint-mode-${mode.id}`}
+                onClick={() => onPaintModeChange(mode.id)}
+                className={`py-1 font-medium transition-colors ${
+                  paintMode === mode.id
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'bg-[#181d27] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {mode.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Sub-Tools: Brush / Select Face / Face Eraser */}
+          <div className="grid grid-cols-3 gap-1 text-[11px]">
+            <button
+              type="button"
+              data-testid="paint-subtool-brush"
+              onClick={() => onPaintSubToolChange('brush')}
+              title="Pincel de pintura"
+              className={`inline-flex items-center justify-center gap-1 py-1 rounded border transition-colors ${
+                paintSubTool === 'brush'
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
+                  : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
+              }`}
+            >
+              <Paintbrush className="w-3 h-3" />
+              <span>Pincel</span>
+            </button>
+            <button
+              type="button"
+              data-testid="paint-subtool-select_face"
+              onClick={() => onPaintSubToolChange('select_face')}
+              title="Selecionar múltiplas faces (ou Shift+Clique)"
+              className={`inline-flex items-center justify-center gap-1 py-1 rounded border transition-colors ${
+                paintSubTool === 'select_face'
+                  ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/45'
+                  : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
+              }`}
+            >
+              <MousePointerClick className="w-3 h-3" />
+              <span>Faces</span>
+            </button>
+            <button
+              type="button"
+              data-testid="paint-subtool-eraser"
+              onClick={() => onPaintSubToolChange('eraser')}
+              title="Remover pintura específica da face e restaurar padrão do bloco"
+              className={`inline-flex items-center justify-center gap-1 py-1 rounded border transition-colors ${
+                paintSubTool === 'eraser'
+                  ? 'bg-rose-500/20 text-rose-200 border-rose-500/45'
+                  : 'bg-[#1a1f29] text-slate-300 border-[#283040] hover:bg-[#222836]'
+              }`}
+            >
+              <Eraser className="w-3 h-3" />
+              <span>Limpar</span>
+            </button>
+          </div>
+
+          {/* Procedural Texture Selector */}
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between">
+              <label
+                htmlFor="face-texture-select"
+                className="text-[10px] text-slate-400"
+              >
+                Textura da Superfície
+              </label>
+              <button
+                type="button"
+                onClick={() => setShowUvControls((v) => !v)}
+                className="text-[10px] text-cyan-300 hover:underline"
+              >
+                {showUvControls ? 'Ocultar UV' : 'Ajustar UV'}
+              </button>
+            </div>
+            <select
+              id="face-texture-select"
+              data-testid="face-texture-select"
+              value={activeTextureMapId}
+              onChange={(e) => onSelectTextureMapId(e.target.value)}
+              className="bg-[#1a1f29] border border-[#2a3242] focus:border-cyan-500 focus:outline-none rounded px-2 py-1 text-xs text-slate-100"
+            >
+              {PROCEDURAL_TEXTURE_PRESETS.map((tex) => (
+                <option key={tex.id} value={tex.id}>
+                  {tex.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {showUvControls && (
+            <div className="bg-[#171c26] border border-[#252d3d] rounded p-2 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span>Mapeamento UV da Face</span>
+                <button
+                  type="button"
+                  onClick={() => onActiveFaceUvChange({ ...DEFAULT_FACE_UV })}
+                  className="inline-flex items-center gap-0.5 text-slate-300 hover:text-amber-300"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Reset</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1 text-[10px]">
+                <label className="flex flex-col bg-[#11141a] border border-[#252c3b] rounded px-1 py-0.5">
+                  <span className="text-slate-400">Escala U</span>
+                  <input
+                    type="number"
+                    step={0.25}
+                    min={0.1}
+                    max={8}
+                    value={activeFaceUv.scaleX}
+                    onChange={(e) =>
+                      onActiveFaceUvChange({
+                        ...activeFaceUv,
+                        scaleX: Number(e.target.value) || 1,
+                      })
+                    }
+                    className="w-full bg-transparent font-mono-tabular text-slate-100 focus:outline-none"
+                  />
+                </label>
+                <label className="flex flex-col bg-[#11141a] border border-[#252c3b] rounded px-1 py-0.5">
+                  <span className="text-slate-400">Escala V</span>
+                  <input
+                    type="number"
+                    step={0.25}
+                    min={0.1}
+                    max={8}
+                    value={activeFaceUv.scaleY}
+                    onChange={(e) =>
+                      onActiveFaceUvChange({
+                        ...activeFaceUv,
+                        scaleY: Number(e.target.value) || 1,
+                      })
+                    }
+                    className="w-full bg-transparent font-mono-tabular text-slate-100 focus:outline-none"
+                  />
+                </label>
+                <label className="flex flex-col bg-[#11141a] border border-[#252c3b] rounded px-1 py-0.5">
+                  <span className="text-slate-400">Rot (°)</span>
+                  <input
+                    type="number"
+                    step={15}
+                    value={activeFaceUv.rotationDeg}
+                    onChange={(e) =>
+                      onActiveFaceUvChange({
+                        ...activeFaceUv,
+                        rotationDeg: Number(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full bg-transparent font-mono-tabular text-slate-100 focus:outline-none"
+                  />
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-1 text-[10px]">
+                <label className="flex items-center justify-between bg-[#11141a] border border-[#252c3b] rounded px-1.5 py-0.5">
+                  <span className="text-slate-400">Off U</span>
+                  <input
+                    type="number"
+                    step={0.1}
+                    value={activeFaceUv.offsetX}
+                    onChange={(e) =>
+                      onActiveFaceUvChange({
+                        ...activeFaceUv,
+                        offsetX: Number(e.target.value) || 0,
+                      })
+                    }
+                    className="w-12 bg-transparent font-mono-tabular text-slate-100 text-right focus:outline-none"
+                  />
+                </label>
+                <label className="flex items-center justify-between bg-[#11141a] border border-[#252c3b] rounded px-1.5 py-0.5">
+                  <span className="text-slate-400">Off V</span>
+                  <input
+                    type="number"
+                    step={0.1}
+                    value={activeFaceUv.offsetY}
+                    onChange={(e) =>
+                      onActiveFaceUvChange({
+                        ...activeFaceUv,
+                        offsetY: Number(e.target.value) || 0,
+                      })
+                    }
+                    className="w-12 bg-transparent font-mono-tabular text-slate-100 text-right focus:outline-none"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* Quick Face Selection & Copy/Paste Actions */}
+          <div className="grid grid-cols-2 gap-1 text-[11px]">
+            <button
+              type="button"
+              data-testid="btn-paint-selected-faces"
+              disabled={selectedFacesCount === 0}
+              onClick={onPaintSelectedFaces}
+              className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/40 disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <PaintBucket className="w-3 h-3" />
+              <span>Pintar Sel.</span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-erase-selected-faces"
+              disabled={selectedFacesCount === 0}
+              onClick={onEraseSelectedFacesPaint}
+              className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35 disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <Eraser className="w-3 h-3" />
+              <span>Restaurar</span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-copy-face-props"
+              onClick={onCopyFaceProperties}
+              className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-[#1a1f29] hover:bg-[#242b39] text-slate-200 border border-[#283040]"
+            >
+              <ClipboardCopy className="w-3 h-3" />
+              <span>Copiar Face</span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-paste-face-props"
+              disabled={!hasCopiedFaceAppearance}
+              onClick={onPasteFaceProperties}
+              className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-[#1a1f29] hover:bg-[#242b39] text-slate-200 border border-[#283040] disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <ClipboardPaste className="w-3 h-3" />
+              <span>Colar</span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-select-all-block-faces"
+              disabled={selectedBlocksCount === 0}
+              onClick={onSelectAllFacesOfSelectedBlocks}
+              className="px-1.5 py-1 rounded bg-[#1a1f29] hover:bg-[#242b39] text-slate-300 border border-[#283040] disabled:opacity-40 disabled:pointer-events-none"
+            >
+              6 Faces do Bloco
+            </button>
+            <button
+              type="button"
+              data-testid="btn-clear-face-selection"
+              disabled={selectedFacesCount === 0}
+              onClick={onClearFaceSelection}
+              className="px-1.5 py-1 rounded bg-[#1a1f29] hover:bg-[#242b39] text-slate-300 border border-[#283040] disabled:opacity-40 disabled:pointer-events-none"
+            >
+              Limpar Sel.
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Variable Block Dimensions + Snap Mode */}
       <section className="p-2.5 border-b border-[#252b38] flex flex-col gap-2">

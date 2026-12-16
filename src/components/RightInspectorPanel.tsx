@@ -1,8 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ClipboardCopy,
+  ClipboardPaste,
   Combine,
   Copy,
   Crosshair,
+  Eraser,
   Eye,
   EyeOff,
   FolderPlus,
@@ -20,13 +25,16 @@ import type {
   AnchorKind,
   AssetAnalysisResult,
   AssetCategoryId,
+  BaseBodyPresetId,
   CategorySpecificData,
   ComponentKind,
   EntityComponent,
   EntityTemplateId,
+  FaceSelectionKey,
   JointAxesConfig,
   JointRotationLimits,
   MfsAnchorPoint,
+  MfsBaseBodyRecord,
   MfsGroup,
   MfsLayer,
   MfsMaterial,
@@ -47,11 +55,18 @@ import {
 } from '../assets/registry';
 import { formatCm, MAX_BLOCK_DIM, type BlockMap } from '../voxel/voxelStore';
 import {
+  BLOCK_FACE_IDS,
+  BLOCK_FACE_SHORT_LABELS,
+  faceSelectionKeyStr,
+  resolveFaceAppearance,
+} from '../voxel/facePaint';
+import {
   getBlockEffectiveOrigin,
   getBlockTransformOrIdentity,
   hasBlockTransform,
 } from '../voxel/blockTransform';
 import { getMaterialById } from '../materials/materials';
+import { MFS_FORMAT_VERSION } from '../project/mfsFormat';
 import type { PoseMap } from '../entity/kinematics';
 import {
   getComponentDisplayName,
@@ -130,6 +145,10 @@ interface RightInspectorPanelProps {
   }) => void;
   onUpdateAnchor: (id: string, patch: Partial<MfsAnchorPoint>) => void;
   onDeleteAnchor: (id: string) => void;
+  baseBodies: MfsBaseBodyRecord[];
+  onAddBaseBody: (presetId: BaseBodyPresetId) => void;
+  onReplaceBaseBody: (presetId: BaseBodyPresetId) => void;
+  onRemoveBaseBodyGeometry: () => void;
   assetType: AssetCategoryId;
   onAssetTypeChange: (nextType: AssetCategoryId) => void;
   spatialUnit: SpatialUnitConfig;
@@ -150,6 +169,14 @@ interface RightInspectorPanelProps {
   bounds: ModelBounds | null;
   isDirty: boolean;
   selectedIds: string[];
+  selectedFaces: FaceSelectionKey[];
+  onDeselectFace: (item: FaceSelectionKey) => void;
+  onClearFaceSelection: () => void;
+  onPaintSelectedFaces: () => void;
+  onEraseSelectedFacesPaint: () => void;
+  onCopyFaceProperties: () => void;
+  onPasteFaceProperties: () => void;
+  hasCopiedFaceAppearance: boolean;
   primarySelectedBlock: VoxelBlock | null;
   proportionLock: boolean;
   onToggleProportionLock: () => void;
@@ -193,6 +220,7 @@ interface RightInspectorPanelProps {
   onSetActiveLayerId: (id: string) => void;
   onCreateGroup: (name?: string) => void;
   onRenameGroup: (id: string, name: string) => void;
+  onReorderGroup: (id: string, direction: -1 | 1) => void;
   onToggleGroupVisible: (id: string) => void;
   onToggleGroupLocked: (id: string) => void;
   onSelectGroupBlocks: (id: string) => void;
@@ -288,6 +316,10 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onAddAnchor,
   onUpdateAnchor,
   onDeleteAnchor,
+  baseBodies,
+  onAddBaseBody,
+  onReplaceBaseBody,
+  onRemoveBaseBodyGeometry,
   assetType,
   onAssetTypeChange,
   spatialUnit,
@@ -305,6 +337,14 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   bounds,
   isDirty,
   selectedIds,
+  selectedFaces,
+  onDeselectFace,
+  onClearFaceSelection,
+  onPaintSelectedFaces,
+  onEraseSelectedFacesPaint,
+  onCopyFaceProperties,
+  onPasteFaceProperties,
+  hasCopiedFaceAppearance,
   primarySelectedBlock,
   proportionLock,
   onToggleProportionLock,
@@ -341,6 +381,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
   onSetActiveLayerId,
   onCreateGroup,
   onRenameGroup,
+  onReorderGroup,
   onToggleGroupVisible,
   onToggleGroupLocked,
   onSelectGroupBlocks,
@@ -615,6 +656,10 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
             onAddAnchor={onAddAnchor}
             onUpdateAnchor={onUpdateAnchor}
             onDeleteAnchor={onDeleteAnchor}
+            baseBodies={baseBodies}
+            onAddBaseBody={onAddBaseBody}
+            onReplaceBaseBody={onReplaceBaseBody}
+            onRemoveBaseBodyGeometry={onRemoveBaseBodyGeometry}
           />
         )}
 
@@ -626,6 +671,89 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                 <span className="text-amber-300 font-semibold truncate max-w-[160px]">
                   {activeComponentLabel}
                 </span>
+              </div>
+            )}
+            {selectedFaces.length > 0 && (
+              <div
+                data-testid="inspector-selected-faces"
+                className="bg-[#121822] border border-cyan-500/35 rounded p-2 flex flex-col gap-1.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-cyan-300">
+                    Faces Selecionadas ({selectedFaces.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onClearFaceSelection}
+                    className="text-[10px] text-slate-400 hover:text-cyan-200"
+                  >
+                    Limpar
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                  {selectedFaces.map((item) => {
+                    const key = faceSelectionKeyStr(item);
+                    const blk = blockMap.get(item.blockId);
+                    const resolved = blk ? resolveFaceAppearance(blk, item.face) : null;
+                    return (
+                      <span
+                        key={key}
+                        className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded bg-[#0f131b] border border-[#283244] text-[10px] font-mono-tabular text-slate-200"
+                      >
+                        {resolved && (
+                          <span
+                            className="w-2 h-2 rounded-xs shrink-0"
+                            style={{ backgroundColor: resolved.color }}
+                          />
+                        )}
+                        <span>{BLOCK_FACE_SHORT_LABELS[item.face]}</span>
+                        <button
+                          type="button"
+                          aria-label={`Remover face ${BLOCK_FACE_SHORT_LABELS[item.face]}`}
+                          onClick={() => onDeselectFace(item)}
+                          className="text-slate-400 hover:text-rose-400 p-0.5 leading-none"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-2 gap-1 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={onPaintSelectedFaces}
+                    className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/40"
+                  >
+                    <PaintBucket className="w-3 h-3" />
+                    <span>Pintar Faces</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onEraseSelectedFacesPaint}
+                    className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35"
+                  >
+                    <Eraser className="w-3 h-3" />
+                    <span>Restaurar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onCopyFaceProperties}
+                    className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-[#1a1f29] hover:bg-[#242b39] text-slate-200 border border-[#283040]"
+                  >
+                    <ClipboardCopy className="w-3 h-3" />
+                    <span>Copiar</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasCopiedFaceAppearance}
+                    onClick={onPasteFaceProperties}
+                    className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-[#1a1f29] hover:bg-[#242b39] text-slate-200 border border-[#283040] disabled:opacity-40 disabled:pointer-events-none"
+                  >
+                    <ClipboardPaste className="w-3 h-3" />
+                    <span>Colar</span>
+                  </button>
+                </div>
               </div>
             )}
             {primarySelectedBlock ? (
@@ -1007,16 +1135,48 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                         </option>
                       ))}
                     </select>
-                    <button
-                      type="button"
-                      onClick={() => onApplyMaterialToSelected(activeMaterialId)}
-                      title={`Aplicar ${getMaterialById(materials, activeMaterialId).name}`}
-                      className="px-2 py-1 rounded text-[11px] font-medium text-slate-200 bg-[#232a38] hover:bg-[#2d3648] border border-[#353f54] whitespace-nowrap"
-                    >
-                      Usar Ativo
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => onApplyMaterialToSelected(activeMaterialId)}
+                        title={`Aplicar ${getMaterialById(materials, activeMaterialId).name}`}
+                        className="px-2 py-1 rounded text-[11px] font-medium text-slate-200 bg-[#232a38] hover:bg-[#2d3648] border border-[#353f54] whitespace-nowrap"
+                      >
+                        Usar Ativo
+                      </button>
+                    </div>
+
+                    {primarySelectedBlock.faces &&
+                      Object.keys(primarySelectedBlock.faces).length > 0 && (
+                        <div className="flex flex-col gap-1 pt-1">
+                          <span className="text-[10px] text-cyan-300">
+                            Pintura por Face (local do bloco)
+                          </span>
+                          <div className="grid grid-cols-6 gap-1">
+                            {BLOCK_FACE_IDS.map((fid) => {
+                              const resolved = resolveFaceAppearance(
+                                primarySelectedBlock,
+                                fid,
+                              );
+                              return (
+                                <div
+                                  key={fid}
+                                  title={`Face ${BLOCK_FACE_SHORT_LABELS[fid]}: ${resolved.color}`}
+                                  className="flex flex-col items-center gap-0.5 bg-[#11141a] border border-[#262e3e] rounded py-0.5"
+                                >
+                                  <span
+                                    className="w-3 h-3 rounded-xs border border-white/20"
+                                    style={{ backgroundColor: resolved.color }}
+                                  />
+                                  <span className="text-[9px] font-mono-tabular text-slate-400">
+                                    {BLOCK_FACE_SHORT_LABELS[fid]}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                   </div>
-                </div>
 
                 {/* Add on Face */}
                 <div className="pt-2 border-t border-[#222836]">
@@ -1278,7 +1438,25 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                           </button>
                         )}
 
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onReorderGroup(grp.id, -1)}
+                            aria-label="Mover grupo para cima"
+                            title="Mover grupo para cima"
+                            className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-[#252c3c]"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onReorderGroup(grp.id, 1)}
+                            aria-label="Mover grupo para baixo"
+                            title="Mover grupo para baixo"
+                            className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-[#252c3c]"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => onToggleGroupVisible(grp.id)}
@@ -1611,7 +1789,9 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = ({
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-400">Formato</dt>
-                  <dd className="font-mono-tabular text-slate-300">MFS 1.3.0</dd>
+                  <dd className="font-mono-tabular text-slate-300">
+                    MFS {MFS_FORMAT_VERSION}
+                  </dd>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-400">Unidade Espacial</dt>

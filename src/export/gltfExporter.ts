@@ -29,6 +29,11 @@ import {
   hasBlockTransform,
 } from '../voxel/blockTransform';
 import {
+  encodeBatchKey,
+  getBlockFaceMaterialSlotKeys,
+} from '../voxel/facePaint';
+import { createProceduralTexture } from '../materials/textures';
+import {
   getGroupsBoundToComponent,
   orderComponentsTopologically,
   partitionBlocksByGroup,
@@ -110,37 +115,81 @@ export function optimizeBlockMapLossless(source: BlockMap): BlockMap {
   return current;
 }
 
+interface ExportMaterialRegistry {
+  getOrCreate: (materialId: string, textureMapId?: string | null) => THREE.MeshStandardMaterial;
+  dispose: () => void;
+}
+
 function createExportThreeMaterials(
   materials: MfsMaterial[],
-): { map: Map<string, THREE.MeshStandardMaterial>; list: THREE.MeshStandardMaterial[] } {
-  const map = new Map<string, THREE.MeshStandardMaterial>();
-  const list: THREE.MeshStandardMaterial[] = [];
+): ExportMaterialRegistry {
+  const byId = new Map(materials.map((m) => [m.id, m]));
+  const matCache = new Map<string, THREE.MeshStandardMaterial>();
+  const texCache = new Map<string, THREE.Texture>();
 
-  for (const m of materials) {
-    const isTransparent = m.opacity < 0.999;
+  const getTex = (textureMapId?: string | null): THREE.Texture | null => {
+    if (!textureMapId || textureMapId === 'voxel_grid' || textureMapId === 'none') {
+      return null;
+    }
+    if (texCache.has(textureMapId)) {
+      return texCache.get(textureMapId)!;
+    }
+    const tex = createProceduralTexture(textureMapId, null);
+    if (tex) {
+      texCache.set(textureMapId, tex);
+    }
+    return tex;
+  };
+
+  const getOrCreate = (
+    materialId: string,
+    textureMapId?: string | null,
+  ): THREE.MeshStandardMaterial => {
+    const m = byId.get(materialId) ?? materials[0];
+    const resolvedTexId = textureMapId !== undefined ? textureMapId : m?.textureMapId ?? null;
+    const key = encodeBatchKey(m?.id ?? materialId, resolvedTexId);
+    const existing = matCache.get(key);
+    if (existing) return existing;
+
+    const isTransparent = (m?.opacity ?? 1) < 0.999;
+    const mapTex = getTex(resolvedTexId);
     const mat = new THREE.MeshStandardMaterial({
-      name: m.name,
+      name: resolvedTexId ? `${m?.name ?? materialId}_${resolvedTexId}` : (m?.name ?? materialId),
       color: 0xffffff,
       vertexColors: true,
-      roughness: m.roughness,
-      metalness: m.metalness,
-      opacity: m.opacity,
+      roughness: m?.roughness ?? 0.7,
+      metalness: m?.metalness ?? 0.05,
+      opacity: m?.opacity ?? 1,
       transparent: isTransparent,
       depthWrite: !isTransparent,
-      emissive: new THREE.Color(m.emissive || '#000000'),
-      emissiveIntensity: m.emissiveIntensity ?? 0,
+      emissive: new THREE.Color(m?.emissive || '#000000'),
+      emissiveIntensity: m?.emissiveIntensity ?? 0,
+      ...(mapTex ? { map: mapTex } : {}),
     });
-    map.set(m.id, mat);
-    list.push(mat);
+    matCache.set(key, mat);
+    return mat;
+  };
+
+  // Pre-seed base materials so fallback works cleanly
+  for (const m of materials) {
+    getOrCreate(m.id, m.textureMapId ?? null);
   }
 
-  return { map, list };
+  return {
+    getOrCreate,
+    dispose: () => {
+      for (const m of matCache.values()) m.dispose();
+      for (const t of texCache.values()) t.dispose();
+      matCache.clear();
+      texCache.clear();
+    },
+  };
 }
 
 function buildMeshesForBlockSet(
   blocks: BlockMap,
   materials: MfsMaterial[],
-  threeMatMap: Map<string, THREE.MeshStandardMaterial>,
+  matRegistry: ExportMaterialRegistry,
   pivotOffset: Vector3Tuple,
   hiddenLayers?: Set<string>,
   meshNamePrefix = 'VoxelMesh',
@@ -156,19 +205,38 @@ function buildMeshesForBlockSet(
   const occupancy = new SpatialOccupancyIndex(blocks, materials, undefined, hiddenLayers);
   const chunks = groupBlocksByChunk(blocks, undefined, hiddenLayers);
 
-  // Merge batches across chunks by materialId for clean low-draw-call output
-  const mergedByMat = new Map<
+  // Merge batches across chunks by (materialId, textureMapId) batchKey
+  const mergedByBatch = new Map<
     string,
-    { pos: number[]; norm: number[]; uv: number[]; col: number[]; idx: number[]; vOffset: number }
+    {
+      materialId: string;
+      textureMapId: string | null;
+      pos: number[];
+      norm: number[];
+      uv: number[];
+      col: number[];
+      idx: number[];
+      vOffset: number;
+    }
   >();
 
   for (const [ck, chunkBlocks] of chunks.entries()) {
     const built = buildChunkGeometryBuffers(ck, chunkBlocks, occupancy, materials);
     for (const batch of built.batches) {
-      let acc = mergedByMat.get(batch.materialId);
+      const batchKey = encodeBatchKey(batch.materialId, batch.textureMapId);
+      let acc = mergedByBatch.get(batchKey);
       if (!acc) {
-        acc = { pos: [], norm: [], uv: [], col: [], idx: [], vOffset: 0 };
-        mergedByMat.set(batch.materialId, acc);
+        acc = {
+          materialId: batch.materialId,
+          textureMapId: batch.textureMapId,
+          pos: [],
+          norm: [],
+          uv: [],
+          col: [],
+          idx: [],
+          vOffset: 0,
+        };
+        mergedByBatch.set(batchKey, acc);
       }
 
       const vCount = batch.positions.length / 3;
@@ -191,7 +259,7 @@ function buildMeshesForBlockSet(
     }
   }
 
-  for (const [matId, acc] of mergedByMat.entries()) {
+  for (const acc of mergedByBatch.values()) {
     if (acc.idx.length === 0) continue;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(acc.pos, 3));
@@ -201,9 +269,11 @@ function buildMeshesForBlockSet(
     geo.setIndex(acc.idx);
     geo.computeBoundingSphere();
 
-    const mat = threeMatMap.get(matId) ?? Array.from(threeMatMap.values())[0];
+    const mat = matRegistry.getOrCreate(acc.materialId, acc.textureMapId);
     const mesh = new THREE.Mesh(geo, mat);
-    mesh.name = `${meshNamePrefix}_${matId}`;
+    mesh.name = acc.textureMapId
+      ? `${meshNamePrefix}_${acc.materialId}_${acc.textureMapId}`
+      : `${meshNamePrefix}_${acc.materialId}`;
     meshes.push(mesh);
     geometries.push(geo);
     triangles += acc.idx.length / 3;
@@ -213,9 +283,16 @@ function buildMeshesForBlockSet(
     if (!hasBlockTransform(blk)) continue;
     if (blk.layerId && hiddenLayers?.has(blk.layerId)) continue;
 
-    const geo = buildTransformedBlockGeometry(blk);
-    const mat = threeMatMap.get(blk.materialId) ?? Array.from(threeMatMap.values())[0];
-    const mesh = new THREE.Mesh(geo, mat);
+    const geo = buildTransformedBlockGeometry(blk, materials);
+    const { slots } = getBlockFaceMaterialSlotKeys(blk, materials);
+    const meshMat =
+      slots.length <= 1
+        ? matRegistry.getOrCreate(
+            slots[0]?.materialId ?? blk.materialId,
+            slots[0]?.textureMapId ?? null,
+          )
+        : slots.map((s) => matRegistry.getOrCreate(s.materialId, s.textureMapId));
+    const mesh = new THREE.Mesh(geo, meshMat);
     mesh.name = `${meshNamePrefix}_Free_${blk.id}`;
 
     const center = getBlockWorldCenter(blk);
@@ -256,7 +333,7 @@ export function buildExportSceneGraph(
     : cloneBlockMap(input.blocks);
   const optimizedBlocksAfter = workingBlocks.size;
 
-  const { map: threeMatMap, list: createdMats } = createExportThreeMaterials(input.materials);
+  const matRegistry = createExportThreeMaterials(input.materials);
   const createdGeometries: THREE.BufferGeometry[] = [];
 
   const root = new THREE.Group();
@@ -351,7 +428,7 @@ export function buildExportSceneGraph(
           const built = buildMeshesForBlockSet(
             visibleCompBlocks,
             input.materials,
-            threeMatMap,
+            matRegistry,
             comp.pivot,
             input.hiddenLayers,
             `${sanitizeNodeName(comp.name)}_Mesh`,
@@ -383,7 +460,7 @@ export function buildExportSceneGraph(
       const built = buildMeshesForBlockSet(
         visibleUnassigned,
         input.materials,
-        threeMatMap,
+        matRegistry,
         input.transform.pivot,
         input.hiddenLayers,
         'Unassigned_Mesh',
@@ -408,7 +485,7 @@ export function buildExportSceneGraph(
         const built = buildMeshesForBlockSet(
           gBlocks,
           input.materials,
-          threeMatMap,
+          matRegistry,
           input.transform.pivot,
           input.hiddenLayers,
           sanitizeNodeName(grp.name),
@@ -425,7 +502,7 @@ export function buildExportSceneGraph(
         const built = buildMeshesForBlockSet(
           unassigned,
           input.materials,
-          threeMatMap,
+          matRegistry,
           input.transform.pivot,
           input.hiddenLayers,
           'Base',
@@ -447,7 +524,7 @@ export function buildExportSceneGraph(
       const built = buildMeshesForBlockSet(
         visibleBlocks,
         input.materials,
-        threeMatMap,
+        matRegistry,
         input.transform.pivot,
         input.hiddenLayers,
         sanitizeNodeName(input.projectName || 'Model'),
@@ -519,7 +596,7 @@ export function buildExportSceneGraph(
     },
     dispose: () => {
       for (const g of createdGeometries) g.dispose();
-      for (const m of createdMats) m.dispose();
+      matRegistry.dispose();
     },
   };
 }

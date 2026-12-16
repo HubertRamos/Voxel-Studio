@@ -1,5 +1,7 @@
 import React from 'react';
 import type {
+  PaintMode,
+  PaintSubTool,
   SpatialUnitConfig,
   ToolId,
   TransformSpace,
@@ -7,6 +9,7 @@ import type {
   WorkspaceMode,
 } from '../types/voxel';
 import type { ViewportHitInfo } from '../viewport/VoxelViewportEngine';
+import { BLOCK_FACE_SHORT_LABELS } from '../voxel/facePaint';
 import { formatCm, type BlockMap } from '../voxel/voxelStore';
 
 interface StatusBarProps {
@@ -14,6 +17,9 @@ interface StatusBarProps {
   totalUnitVolume: number;
   spatialUnit: SpatialUnitConfig;
   activeTool: ToolId;
+  paintMode?: PaintMode;
+  paintSubTool?: PaintSubTool;
+  selectedFacesCount?: number;
   blockGizmoMode?: TransformToolMode;
   transformSpace?: TransformSpace;
   symmetryX: boolean;
@@ -39,6 +45,18 @@ const TOOL_LABELS: Record<ToolId, string> = {
   mirror: 'Espelhar',
 };
 
+const PAINT_MODE_LABELS: Record<PaintMode, string> = {
+  face: 'Por Face',
+  block: 'Por Bloco',
+  selection: 'Por Seleção',
+};
+
+const PAINT_SUBTOOL_LABELS: Record<PaintSubTool, string> = {
+  brush: 'Pincel',
+  select_face: 'Selecionar Faces',
+  eraser: 'Borracha de Face',
+};
+
 const GIZMO_LABELS: Record<TransformToolMode, string> = {
   translate: 'Mover 3D (W)',
   rotate: 'Girar 3D (E)',
@@ -57,6 +75,9 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   totalUnitVolume,
   spatialUnit,
   activeTool,
+  paintMode,
+  paintSubTool,
+  selectedFacesCount = 0,
   blockGizmoMode,
   transformSpace,
   symmetryX,
@@ -95,9 +116,26 @@ export const StatusBar: React.FC<StatusBarProps> = ({
               ? `${GIZMO_LABELS[blockGizmoMode]} · ${
                   transformSpace === 'local' ? 'Local' : 'Global'
                 }`
-              : TOOL_LABELS[activeTool]}
+              : activeTool === 'paint' && paintMode
+                ? `${TOOL_LABELS[activeTool]} (${PAINT_MODE_LABELS[paintMode]}${
+                    paintSubTool && paintSubTool !== 'brush'
+                      ? ` · ${PAINT_SUBTOOL_LABELS[paintSubTool]}`
+                      : ''
+                  })`
+                : TOOL_LABELS[activeTool]}
           </strong>
         </span>
+
+        {selectedFacesCount > 0 && (
+          <>
+            <span className="text-slate-600" aria-hidden="true">
+              ·
+            </span>
+            <span className="font-mono-tabular text-cyan-300 whitespace-nowrap">
+              Faces sel.: {selectedFacesCount}
+            </span>
+          </>
+        )}
 
         {activeComponentName && (
           <>
@@ -137,7 +175,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                   )} × ${formatCm(hoveredBlock.h, spatialUnit.baseUnitCm)} × ${formatCm(
                     hoveredBlock.d,
                     spatialUnit.baseUnitCm,
-                  )})`
+                  )})${
+                    hoverHit.faceId
+                      ? ` · Face ${BLOCK_FACE_SHORT_LABELS[hoverHit.faceId]}`
+                      : ''
+                  }`
                 : ''}
             </span>
           </>

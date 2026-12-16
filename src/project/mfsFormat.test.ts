@@ -169,7 +169,7 @@ test('export and re-import .mfs v1.3.0 preserves Entity Studio humanoid componen
   });
 
   const imported = parseMfsFile(exportToMfsJson(built));
-  assert.equal(imported.version, '1.3.0');
+  assert.equal(imported.version, MFS_FORMAT_VERSION);
   assert.equal(imported.metadata.entity?.studioMode, 'entity');
   assert.equal(imported.metadata.entity?.entityType, 'humanoid');
   assert.equal(imported.metadata.entity?.components.length, 26);
@@ -203,4 +203,114 @@ test('parseMfsFile rejects malformed or wrong-format files', () => {
       ),
     /Identificador de formato inválido/,
   );
+});
+
+test('export and re-import .mfs v1.4.0 preserves per-face color, material, textureMapId, UV, baseBodyId, and baseBodies', () => {
+  const proj = createEmptyProject({
+    studioMode: 'entity',
+    entityType: 'humanoid',
+    baseBodyPresetId: 'humanoid_robust',
+    projectName: 'Colosso Rúnico',
+  });
+  assert.equal(proj.version, MFS_FORMAT_VERSION);
+  assert.ok(proj.voxels.length > 0);
+  assert.equal(proj.metadata.baseBodies?.length, 1);
+  assert.equal(proj.metadata.baseBodies?.[0].presetId, 'humanoid_robust');
+
+  const modifiedVoxels = proj.voxels.map((v, idx) =>
+    idx === 0
+      ? {
+          ...v,
+          faces: {
+            px: {
+              color: '#38bdf8',
+              materialId: 'mat_emissive_rune',
+              textureMapId: 'scales_runic',
+              uv: { scaleX: 2, scaleY: 1.5, offsetX: 0.25, offsetY: -0.1, rotationDeg: 90 },
+            },
+            ny: {
+              color: '#0f172a',
+              materialId: 'mat_matte_clay',
+              textureMapId: 'none',
+            },
+          },
+        }
+      : v,
+  );
+
+  const built = buildMfsProject({
+    projectId: proj.projectId,
+    projectName: proj.projectName,
+    assetType: proj.assetType,
+    voxelUnit: proj.voxelUnit,
+    spatialUnit: proj.spatialUnit,
+    createdAt: proj.createdAt,
+    transform: proj.transform,
+    voxels: createBlockMapFromList(modifiedVoxels),
+    symmetryX: true,
+    groups: proj.metadata.groups,
+    layers: proj.metadata.layers,
+    materials: proj.metadata.materials,
+    anchors: proj.metadata.anchors,
+    entity: proj.metadata.entity,
+    baseBodies: proj.metadata.baseBodies,
+  });
+
+  const { project: imported, migratedFromVersion } = parseMfsFileWithInfo(
+    exportToMfsJson(built),
+  );
+  assert.equal(migratedFromVersion, null);
+  assert.equal(imported.version, '1.4.0');
+  assert.equal(imported.metadata.baseBodies?.length, 1);
+  assert.equal(imported.metadata.baseBodies?.[0].presetId, 'humanoid_robust');
+
+  const first = imported.voxels.find((v) => v.id === modifiedVoxels[0].id)!;
+  assert.equal(first.baseBodyId, proj.metadata.baseBodies?.[0].instanceId);
+  assert.equal(first.faces?.px?.color, '#38bdf8');
+  assert.equal(first.faces?.px?.materialId, 'mat_emissive_rune');
+  assert.equal(first.faces?.px?.textureMapId, 'scales_runic');
+  assert.deepEqual(first.faces?.px?.uv, {
+    scaleX: 2,
+    scaleY: 1.5,
+    offsetX: 0.25,
+    offsetY: -0.1,
+    rotationDeg: 90,
+  });
+  assert.equal(first.faces?.ny?.textureMapId, 'none');
+  assert.equal(first.faces?.pz, undefined);
+});
+
+test('parseMfsFile migrates v1.3.0 project cleanly without faces or baseBodies', () => {
+  const v130 = JSON.stringify({
+    format: 'MYTHFORGE_MFS',
+    version: '1.3.0',
+    projectId: 'p130',
+    projectName: 'Legado 1.3',
+    assetType: 'weapon',
+    voxelUnit: 1,
+    spatialUnit: { baseUnitCm: 0.8, label: '0.8 cm' },
+    createdAt: '2026-12-15T00:00:00.000Z',
+    updatedAt: '2026-12-15T00:00:00.000Z',
+    voxels: [
+      { id: 'b1', x: 0, y: 0, z: 0, w: 2, h: 2, d: 2, color: '#94a3b8', materialId: 'mat_forged_steel' },
+    ],
+    metadata: {
+      targetGame: 'MYTHFORGE FRONTIER',
+      symmetryX: false,
+      groups: [],
+      layers: [],
+      materials: createDefaultMaterials(),
+      joints: [],
+      skeleton: null,
+      anchors: [],
+      entity: null,
+      animations: [],
+    },
+  });
+
+  const { project, migratedFromVersion } = parseMfsFileWithInfo(v130);
+  assert.equal(migratedFromVersion, '1.3.0');
+  assert.equal(project.version, '1.4.0');
+  assert.equal(project.voxels[0].faces, undefined);
+  assert.equal(project.metadata.baseBodies?.length, 0);
 });

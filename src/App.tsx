@@ -104,6 +104,23 @@ export default function App() {
         <LeftToolPanel
           activeTool={editor.activeTool}
           onSelectTool={editor.setActiveTool}
+          paintMode={editor.paintMode}
+          onPaintModeChange={editor.setPaintMode}
+          paintSubTool={editor.paintSubTool}
+          onPaintSubToolChange={editor.setPaintSubTool}
+          activeTextureMapId={editor.activeTextureMapId}
+          onSelectTextureMapId={editor.setActiveTextureMapId}
+          activeFaceUv={editor.activeFaceUv}
+          onActiveFaceUvChange={editor.setActiveFaceUv}
+          selectedFacesCount={editor.selectedFaces.length}
+          selectedBlocksCount={editor.selectedIds.length}
+          hasCopiedFaceAppearance={Boolean(editor.copiedFaceAppearance)}
+          onPaintSelectedFaces={editor.paintSelectedFaces}
+          onEraseSelectedFacesPaint={editor.eraseSelectedFacesPaint}
+          onCopyFaceProperties={editor.copyFaceProperties}
+          onPasteFaceProperties={editor.pasteFaceProperties}
+          onSelectAllFacesOfSelectedBlocks={editor.selectAllFacesOfSelectedBlocks}
+          onClearFaceSelection={editor.clearFaceSelection}
           buildSize={editor.buildSize}
           onBuildSizeChange={editor.setBuildSize}
           snapMode={editor.snapMode}
@@ -292,6 +309,10 @@ export default function App() {
           onAddAnchor={editor.addAnchorPoint}
           onUpdateAnchor={editor.updateAnchorPoint}
           onDeleteAnchor={editor.deleteAnchorPoint}
+          baseBodies={editor.baseBodies}
+          onAddBaseBody={editor.addBaseBodyToProject}
+          onReplaceBaseBody={editor.replaceBaseBody}
+          onRemoveBaseBodyGeometry={editor.removeBaseBodyGeometry}
           assetType={editor.assetType}
           onAssetTypeChange={editor.setAssetType}
           spatialUnit={editor.spatialUnit}
@@ -309,6 +330,14 @@ export default function App() {
           bounds={editor.modelBounds}
           isDirty={editor.isDirty}
           selectedIds={editor.selectedIds}
+          selectedFaces={editor.selectedFaces}
+          onDeselectFace={editor.deselectFace}
+          onClearFaceSelection={editor.clearFaceSelection}
+          onPaintSelectedFaces={editor.paintSelectedFaces}
+          onEraseSelectedFacesPaint={editor.eraseSelectedFacesPaint}
+          onCopyFaceProperties={editor.copyFaceProperties}
+          onPasteFaceProperties={editor.pasteFaceProperties}
+          hasCopiedFaceAppearance={Boolean(editor.copiedFaceAppearance)}
           primarySelectedBlock={editor.primarySelectedBlock}
           proportionLock={editor.proportionLock}
           onToggleProportionLock={editor.toggleProportionLock}
@@ -345,6 +374,7 @@ export default function App() {
           onSetActiveLayerId={editor.setActiveLayerId}
           onCreateGroup={editor.createGroup}
           onRenameGroup={editor.renameGroup}
+          onReorderGroup={editor.reorderGroup}
           onToggleGroupVisible={editor.toggleGroupVisible}
           onToggleGroupLocked={editor.toggleGroupLocked}
           onSelectGroupBlocks={editor.selectGroupBlocks}
@@ -367,6 +397,9 @@ export default function App() {
         totalUnitVolume={editor.totalUnitVolume}
         spatialUnit={editor.spatialUnit}
         activeTool={editor.activeTool}
+        paintMode={editor.paintMode}
+        paintSubTool={editor.paintSubTool}
+        selectedFacesCount={editor.selectedFaces.length}
         blockGizmoMode={editor.blockGizmoMode}
         transformSpace={editor.transformSpace}
         symmetryX={editor.symmetryX}

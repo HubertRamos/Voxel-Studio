@@ -1,8 +1,17 @@
 import React, { useState } from 'react';
-import { Accessibility, Box, Layers, Sparkles, X } from 'lucide-react';
-import type { AssetCategoryId, EntityTemplateId, StudioMode } from '../types/voxel';
+import { Accessibility, Box, Layers, Sparkles, UserCheck, X } from 'lucide-react';
+import type {
+  AssetCategoryId,
+  BaseBodyPresetId,
+  EntityTemplateId,
+  StudioMode,
+} from '../types/voxel';
 import { listAssetCategories } from '../assets/registry';
 import { listEntityTemplates } from '../entity/entityTemplates';
+import {
+  listBaseBodyArchetypes,
+  listBaseBodyPresets,
+} from '../entity/baseBodies';
 import type { CreateProjectOptions } from '../project/mfsFormat';
 
 interface NewProjectModalProps {
@@ -24,11 +33,15 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
     useState<AssetCategoryId>(defaultAssetType);
   const [selectedEntityType, setSelectedEntityType] =
     useState<EntityTemplateId>('humanoid');
+  const [selectedBaseBodyId, setSelectedBaseBodyId] =
+    useState<BaseBodyPresetId | null>('humanoid_basic');
 
   if (!visible) return null;
 
   const assetCategories = listAssetCategories();
   const entityTemplates = listEntityTemplates();
+  const baseBodyPresets = listBaseBodyPresets('humanoid');
+  const futureArchetypes = listBaseBodyArchetypes().filter((a) => !a.implemented);
   const activeEntityTemplate =
     entityTemplates.find((t) => t.id === selectedEntityType) ?? entityTemplates[0];
 
@@ -40,6 +53,8 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
       onCreate({
         studioMode: 'entity',
         entityType: selectedEntityType,
+        baseBodyPresetId:
+          selectedEntityType === 'humanoid' ? selectedBaseBodyId : null,
         assetType: 'character',
         projectName: projectName.trim() || fallbackName,
       });
@@ -102,7 +117,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
                 <div className="text-xs font-semibold">Entity Studio</div>
                 <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
                   Entidades articuladas com esqueleto, pivôs, partes independentes e
-                  pontos de conexão.
+                  corpos-base editáveis.
                 </p>
               </div>
             </button>
@@ -155,60 +170,143 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
 
           {/* Archetype / Category List */}
           {studioMode === 'entity' ? (
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-300">
-                  Arquétipo de Entidade
-                </span>
-                <span className="text-[11px] text-slate-400">
-                  Base extensível para múltiplos esqueletos
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {entityTemplates.map((tpl) => {
-                  const selected = selectedEntityType === tpl.id;
-                  return (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      disabled={!tpl.implemented}
-                      data-testid={`entity-tpl-${tpl.id}`}
-                      onClick={() => setSelectedEntityType(tpl.id)}
-                      className={`p-2.5 rounded border text-left transition-colors flex flex-col gap-1 ${
-                        !tpl.implemented
-                          ? 'bg-[#131720] border-[#222836] text-slate-500 opacity-60 cursor-not-allowed'
-                          : selected
-                            ? 'bg-amber-500/15 border-amber-500 text-slate-100'
-                            : 'bg-[#1a1f29] border-[#283040] text-slate-200 hover:border-[#3a465e]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-xs font-semibold">{tpl.label}</span>
-                        {!tpl.implemented && (
-                          <span className="text-[10px] text-slate-500">Em breve</span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-400 leading-snug line-clamp-2">
-                        {tpl.description}
-                      </p>
-                    </button>
-                  );
-                })}
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-300">
+                    Arquétipo de Entidade
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    Base extensível para múltiplos esqueletos
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {entityTemplates.map((tpl) => {
+                    const selected = selectedEntityType === tpl.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        disabled={!tpl.implemented}
+                        data-testid={`entity-tpl-${tpl.id}`}
+                        onClick={() => setSelectedEntityType(tpl.id)}
+                        className={`p-2.5 rounded border text-left transition-colors flex flex-col gap-1 ${
+                          !tpl.implemented
+                            ? 'bg-[#131720] border-[#222836] text-slate-500 opacity-60 cursor-not-allowed'
+                            : selected
+                              ? 'bg-amber-500/15 border-amber-500 text-slate-100'
+                              : 'bg-[#1a1f29] border-[#283040] text-slate-200 hover:border-[#3a465e]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-xs font-semibold">{tpl.label}</span>
+                          {!tpl.implemented && (
+                            <span className="text-[10px] text-slate-500">Em breve</span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400 leading-snug line-clamp-2">
+                          {tpl.description}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {activeEntityTemplate?.id === 'humanoid' && (
-                <div className="bg-[#11151d] border border-[#252d3d] rounded p-3 text-[11px] text-slate-300 leading-relaxed flex items-start gap-2">
-                  <Layers className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  <div>
-                    <strong className="text-slate-100">
-                      Boneco Humanoide Articulado (pose T neutra):
-                    </strong>{' '}
-                    Cria imediatamente um boneco voxel articulado com cabeça, pescoço,
-                    tronco, quadril, braços e pernas simétricos. Clique diretamente em
-                    qualquer parte na viewport para esculpir de forma isolada e testar
-                    articulações.
+                <>
+                  {/* Base Body Selector */}
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                        <UserCheck className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Corpo-Base Anatômico Inicial</span>
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        100% editável por bloco e grupo
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      {baseBodyPresets.map((preset) => {
+                        const selected = selectedBaseBodyId === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            data-testid={`base-body-preset-${preset.id}`}
+                            onClick={() => setSelectedBaseBodyId(preset.id)}
+                            className={`p-2.5 rounded border text-left transition-colors flex flex-col gap-1 ${
+                              selected
+                                ? 'bg-amber-500/15 border-amber-500 text-slate-100'
+                                : 'bg-[#1a1f29] border-[#283040] text-slate-200 hover:border-[#3a465e]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-semibold">{preset.name}</span>
+                              <span className="font-mono-tabular text-[10px] text-amber-300">
+                                {preset.heightVoxels}u altura
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 leading-snug">
+                              {preset.description}
+                            </p>
+                          </button>
+                        );
+                      })}
+
+                      <button
+                        type="button"
+                        data-testid="base-body-preset-empty"
+                        onClick={() => setSelectedBaseBodyId(null)}
+                        className={`p-2.5 rounded border text-left transition-colors flex flex-col gap-1 ${
+                          selectedBaseBodyId === null
+                            ? 'bg-sky-500/15 border-sky-500 text-slate-100'
+                            : 'bg-[#1a1f29] border-[#283040] text-slate-200 hover:border-[#3a465e]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-xs font-semibold">
+                            Começar Vazio (Esqueleto)
+                          </span>
+                          <span className="font-mono-tabular text-[10px] text-slate-400">
+                            0 blocos
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 leading-snug">
+                          Apenas o esqueleto articulado, sem blocos anatômicos iniciais.
+                        </p>
+                      </button>
+                    </div>
+
+                    {futureArchetypes.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                        <span>Arquitetado para futuras expansões:</span>
+                        {futureArchetypes.map((arch) => (
+                          <span
+                            key={arch.id}
+                            className="px-1.5 py-0.5 rounded bg-[#12161f] border border-[#222938]"
+                          >
+                            {arch.name}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                </div>
+
+                  <div className="bg-[#11151d] border border-[#252d3d] rounded p-3 text-[11px] text-slate-300 leading-relaxed flex items-start gap-2">
+                    <Layers className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <strong className="text-slate-100">
+                        Anatomia Livre + Esqueleto Independente:
+                      </strong>{' '}
+                      Os blocos do corpo-base são volumes voxel reais organizados por
+                      região (cabeça, tronco, ombros, braços, mãos, pelve, pernas e pés) e
+                      podem ser redimensionados, girados, subdivididos ou substituídos
+                      livremente.
+                    </div>
+                  </div>
+                </>
               )}
             </div>
           ) : (

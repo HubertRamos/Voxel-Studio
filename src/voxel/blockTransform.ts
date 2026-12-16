@@ -483,12 +483,21 @@ export function snapScalarValue(val: number, step: number): number {
   return cleanZero(Math.round(val / step) * step);
 }
 
+import { applyUvTransform } from '../materials/textures';
+import type { MfsMaterial } from '../types/voxel';
+import {
+  BLOCK_FACE_IDS,
+  getBlockFaceMaterialSlotKeys,
+  normalToBlockFaceId,
+} from './facePaint';
+
 /**
  * Builds a centered BoxGeometry(w, h, d) with unit-tiled UVs (1 UV unit per voxel unit)
- * and per-vertex RGB colors matching the merged chunk geometry appearance.
+ * and per-face vertex RGB colors, UV transforms, and compacted material slot indices.
  */
 export function buildTransformedBlockGeometry(
-  block: Pick<VoxelBlock, 'w' | 'h' | 'd' | 'color'>,
+  block: Pick<VoxelBlock, 'w' | 'h' | 'd' | 'color' | 'materialId' | 'faces'>,
+  materials?: MfsMaterial[],
 ): THREE.BoxGeometry {
   const geo = new THREE.BoxGeometry(block.w, block.h, block.d);
   const posAttr = geo.getAttribute('position') as THREE.BufferAttribute;
@@ -496,28 +505,42 @@ export function buildTransformedBlockGeometry(
   const uvAttr = geo.getAttribute('uv') as THREE.BufferAttribute;
   const vCount = posAttr.count;
 
+  const colors = new Float32Array(vCount * 3);
+  const col = new THREE.Color();
+
   for (let i = 0; i < vCount; i++) {
-    const nx = Math.abs(normAttr.getX(i));
-    const ny = Math.abs(normAttr.getY(i));
+    const nx = normAttr.getX(i);
+    const ny = normAttr.getY(i);
+    const nz = normAttr.getZ(i);
+    const faceId = normalToBlockFaceId(nx, ny, nz);
+    const faceOv = block.faces?.[faceId];
+
     const u = uvAttr.getX(i);
     const v = uvAttr.getY(i);
-    if (nx > 0.5) {
-      uvAttr.setXY(i, u * block.d, v * block.h);
-    } else if (ny > 0.5) {
-      uvAttr.setXY(i, u * block.w, v * block.d);
-    } else {
-      uvAttr.setXY(i, u * block.w, v * block.h);
-    }
-  }
-  uvAttr.needsUpdate = true;
+    const uSpan = Math.abs(nx) > 0.5 ? block.d : block.w;
+    const vSpan = Math.abs(ny) > 0.5 ? block.d : block.h;
 
-  const col = new THREE.Color(block.color);
-  const colors = new Float32Array(vCount * 3);
-  for (let i = 0; i < vCount; i++) {
+    if (faceOv?.uv) {
+      const [tu, tv] = applyUvTransform(u, v, faceOv.uv);
+      uvAttr.setXY(i, tu * uSpan, tv * vSpan);
+    } else {
+      uvAttr.setXY(i, u * uSpan, v * vSpan);
+    }
+
+    col.set(faceOv?.color ?? block.color);
     colors[i * 3] = col.r;
     colors[i * 3 + 1] = col.g;
     colors[i * 3 + 2] = col.b;
   }
+  uvAttr.needsUpdate = true;
+
+  if (materials && geo.groups.length === BLOCK_FACE_IDS.length) {
+    const { faceSlotIndices } = getBlockFaceMaterialSlotKeys(block, materials);
+    for (let f = 0; f < geo.groups.length; f++) {
+      geo.groups[f].materialIndex = faceSlotIndices[f];
+    }
+  }
+
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geo.computeBoundingSphere();
   return geo;

@@ -17,21 +17,26 @@ import {
   Lock,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sliders,
   SplitSquareHorizontal,
   Trash2,
   Unlink2,
   Unlock,
+  UserCheck,
+  UserX,
 } from 'lucide-react';
 import type {
   AnchorKind,
+  BaseBodyPresetId,
   ComponentKind,
   EntityComponent,
   EntityTemplateId,
   JointAxesConfig,
   JointRotationLimits,
   MfsAnchorPoint,
+  MfsBaseBodyRecord,
   MfsGroup,
   Vector3Tuple,
   WorkspaceMode,
@@ -44,6 +49,11 @@ import {
   resolveBlockBinding,
   type JointBindingDiagnostics,
 } from '../entity/componentSystem';
+import {
+  countBaseBodyBlocks,
+  hasAnyBaseBodyGeometry,
+  listBaseBodyPresets,
+} from '../entity/baseBodies';
 
 interface EntityStudioPanelProps {
   entityType: EntityTemplateId | null;
@@ -116,6 +126,10 @@ interface EntityStudioPanelProps {
   }) => void;
   onUpdateAnchor: (id: string, patch: Partial<MfsAnchorPoint>) => void;
   onDeleteAnchor: (id: string) => void;
+  baseBodies: MfsBaseBodyRecord[];
+  onAddBaseBody: (presetId: BaseBodyPresetId) => void;
+  onReplaceBaseBody: (presetId: BaseBodyPresetId) => void;
+  onRemoveBaseBodyGeometry: () => void;
 }
 
 const ANCHOR_KINDS: Array<{ id: AnchorKind; label: string }> = [
@@ -256,6 +270,10 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
   onAddAnchor,
   onUpdateAnchor,
   onDeleteAnchor,
+  baseBodies,
+  onAddBaseBody,
+  onReplaceBaseBody,
+  onRemoveBaseBodyGeometry,
 }) => {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
     left_arm: true,
@@ -270,6 +288,19 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
   const [editingCompName, setEditingCompName] = useState('');
   const [newAnchorLabel, setNewAnchorLabel] = useState('');
   const [newAnchorKind, setNewAnchorKind] = useState<AnchorKind>('socket');
+  const [selectedBasePresetId, setSelectedBasePresetId] =
+    useState<BaseBodyPresetId>('humanoid_basic');
+  const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
+
+  const baseBodyPresets = useMemo(() => listBaseBodyPresets('humanoid'), []);
+  const baseBodyBlockCount = useMemo(
+    () => countBaseBodyBlocks(blockMap),
+    [blockMap],
+  );
+  const hasBaseGeometry = useMemo(
+    () => hasAnyBaseBodyGeometry(blockMap) || baseBodies.length > 0,
+    [baseBodies.length, blockMap],
+  );
 
   const byId = useMemo(
     () => new Map(components.map((c) => [c.id, c])),
@@ -412,6 +443,22 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
           </button>
           <button
             type="button"
+            data-testid={`part-lock-${comp.id}`}
+            onClick={() => onToggleComponentLocked(comp.id)}
+            aria-label={comp.locked ? `Desbloquear ${displayLabel}` : `Bloquear ${displayLabel}`}
+            title={comp.locked ? 'Desbloquear parte' : 'Bloquear parte'}
+            className={`p-0.5 rounded ${
+              comp.locked ? 'text-amber-400' : 'text-slate-500 hover:text-slate-100'
+            }`}
+          >
+            {comp.locked ? (
+              <Lock className="w-3 h-3" />
+            ) : (
+              <Unlock className="w-3 h-3" />
+            )}
+          </button>
+          <button
+            type="button"
             data-testid={`part-vis-${comp.id}`}
             onClick={() => onToggleComponentVisible(comp.id)}
             aria-label={comp.visible ? `Ocultar ${displayLabel}` : `Mostrar ${displayLabel}`}
@@ -431,6 +478,119 @@ export const EntityStudioPanel: React.FC<EntityStudioPanelProps> = ({
 
   return (
     <div className="p-3 flex flex-col gap-3">
+      {/* CORPO-BASE ANATÔMICO */}
+      {isHumanoidLayout && (
+        <section
+          data-testid="base-body-library-panel"
+          className="flex flex-col gap-2 p-2.5 rounded border border-[#252d3d] bg-[#12161f]"
+        >
+          <div className="flex items-center justify-between gap-1">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+              <UserCheck className="w-3.5 h-3.5" />
+              <span>Corpo-Base Anatômico</span>
+            </h3>
+            <span className="font-mono-tabular text-[10px] text-slate-400">
+              {baseBodyBlockCount} bloco(s)
+            </span>
+          </div>
+
+          <select
+            aria-label="Selecionar modelo de corpo-base"
+            data-testid="entity-base-body-select"
+            value={selectedBasePresetId}
+            onChange={(e) => {
+              setSelectedBasePresetId(e.target.value as BaseBodyPresetId);
+              setConfirmReplaceOpen(false);
+            }}
+            className="bg-[#1a1f29] border border-[#2a3242] focus:border-amber-500 focus:outline-none rounded px-2 py-1 text-xs text-slate-100"
+          >
+            {baseBodyPresets.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.name} ({preset.heightVoxels}u)
+              </option>
+            ))}
+          </select>
+
+          <div className="grid grid-cols-3 gap-1 text-[11px]">
+            <button
+              type="button"
+              data-testid="btn-add-base-body"
+              onClick={() => {
+                setConfirmReplaceOpen(false);
+                onAddBaseBody(selectedBasePresetId);
+              }}
+              title="Adicionar blocos do corpo-base sem apagar blocos existentes"
+              className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-amber-500/18 hover:bg-amber-500/28 text-amber-200 border border-amber-500/40"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Adicionar</span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-replace-base-body"
+              onClick={() => {
+                if (blockMap.size > 0) {
+                  setConfirmReplaceOpen(true);
+                } else {
+                  onReplaceBaseBody(selectedBasePresetId);
+                }
+              }}
+              title="Substituir corpo-base preservando esqueleto"
+              className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-[#1b202b] hover:bg-[#252c3b] text-slate-200 border border-[#2b3344]"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Substituir</span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-remove-base-body"
+              disabled={!hasBaseGeometry}
+              onClick={() => {
+                setConfirmReplaceOpen(false);
+                onRemoveBaseBodyGeometry();
+              }}
+              title="Remover geometria do corpo-base mantendo o esqueleto intacto"
+              className="inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded bg-rose-500/12 hover:bg-rose-500/22 text-rose-200 border border-rose-500/30 disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <UserX className="w-3 h-3" />
+              <span>Remover</span>
+            </button>
+          </div>
+
+          {confirmReplaceOpen && (
+            <div
+              data-testid="confirm-replace-base-body-banner"
+              className="bg-amber-500/12 border border-amber-500/40 rounded p-2 flex flex-col gap-1.5 text-[11px]"
+            >
+              <p className="text-amber-200 leading-snug">
+                Substituir a geometria do corpo-base atual pelo modelo selecionado? O
+                esqueleto será preservado (Ctrl+Z desfaz).
+              </p>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmReplaceOpen(false)}
+                  className="px-2 py-0.5 rounded bg-[#1b202b] text-slate-300 border border-[#2c3446]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-confirm-replace-base-body"
+                  onClick={() => {
+                    setConfirmReplaceOpen(false);
+                    onReplaceBaseBody(selectedBasePresetId);
+                  }}
+                  className="px-2 py-0.5 rounded bg-amber-500 text-[#11141a] font-semibold hover:bg-amber-400"
+                >
+                  Confirmar
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* PARTES DO PERSONAGEM */}
       <section className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-1.5">

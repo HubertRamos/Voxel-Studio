@@ -90,6 +90,60 @@ export interface TransformSnapSettings {
   scaleStep: number;
 }
 
+export type BlockFaceId = 'px' | 'nx' | 'py' | 'ny' | 'pz' | 'nz';
+
+export interface FaceUvConfig {
+  scaleX: number;
+  scaleY: number;
+  offsetX: number;
+  offsetY: number;
+  rotationDeg: number;
+}
+
+export interface FaceAppearance {
+  color?: string;
+  materialId?: string;
+  textureMapId?: string | null;
+  uv?: FaceUvConfig;
+}
+
+export interface FaceSelectionKey {
+  blockId: string;
+  face: BlockFaceId;
+}
+
+export type PaintMode = 'face' | 'block' | 'selection';
+export type PaintSubTool = 'brush' | 'select_face' | 'eraser';
+
+export interface CopiedFaceProperties {
+  color: string;
+  materialId: string;
+  textureMapId: string | null;
+  uv?: FaceUvConfig;
+}
+
+export type BaseBodyArchetypeId =
+  | 'humanoid'
+  | 'quadruped'
+  | 'creature'
+  | 'animal'
+  | 'fantastic'
+  | (string & {});
+
+export type BaseBodyPresetId =
+  | 'humanoid_basic'
+  | 'humanoid_simplified'
+  | 'humanoid_robust'
+  | (string & {});
+
+export interface MfsBaseBodyRecord {
+  instanceId: string;
+  presetId: BaseBodyPresetId;
+  archetypeId: BaseBodyArchetypeId;
+  name: string;
+  createdAt: string;
+}
+
 export interface VoxelBlock {
   id: string;
   x: number;
@@ -106,6 +160,8 @@ export interface VoxelBlock {
   jointComponentId?: string | null;
   secondaryJointComponentId?: string | null;
   secondaryWeight?: number;
+  faces?: Partial<Record<BlockFaceId, FaceAppearance>>;
+  baseBodyId?: string | null;
 }
 
 /** Legacy 1x1x1 voxel shape accepted when importing v1.0.0 / v1.1.0 .mfs files */
@@ -267,13 +323,14 @@ export interface MfsMetadata {
   skeleton: MfsSkeleton | null;
   animations: MfsAnimation[];
   entity?: MfsEntityData | null;
+  baseBodies?: MfsBaseBodyRecord[];
   categoryData: CategorySpecificData;
   extensions: Record<string, unknown>;
 }
 
 export interface MfsProjectFile {
   format: 'MYTHFORGE_MFS';
-  version: '1.3.0' | '1.2.0' | '1.1.0' | '1.0.0';
+  version: '1.4.0' | '1.3.0' | '1.2.0' | '1.1.0' | '1.0.0';
   projectId: string;
   projectName: string;
   assetType: AssetCategoryId;

@@ -1,12 +1,14 @@
 import type {
   AnchorKind,
   AssetCategoryId,
+  BaseBodyPresetId,
   CategorySpecificData,
   EntityComponent,
   EntityTemplateId,
   JointAxesConfig,
   JointRotationLimits,
   MfsAnchorPoint,
+  MfsBaseBodyRecord,
   MfsCollider,
   MfsEntityData,
   MfsGroup,
@@ -37,6 +39,7 @@ import {
   isFreeTransformedBlockWithinBounds,
   normalizeBlockTransform,
 } from '../voxel/blockTransform';
+import { sanitizeBlockFaces } from '../voxel/facePaint';
 import {
   createDefaultMaterials,
   DEFAULT_MATERIAL_ID,
@@ -58,9 +61,10 @@ import {
   syncGroupsWithComponents,
 } from '../entity/componentSystem';
 import { getEntityTemplate } from '../entity/entityTemplates';
+import { buildBaseBodyBlocksAndGroups } from '../entity/baseBodies';
 
 export const MFS_FORMAT_ID = 'MYTHFORGE_MFS' as const;
-export const MFS_FORMAT_VERSION = '1.3.0' as const;
+export const MFS_FORMAT_VERSION = '1.4.0' as const;
 export const DEFAULT_VOXEL_UNIT = 1.0;
 export const DEFAULT_ASSET_TYPE: AssetCategoryId = 'character';
 const LOCAL_STORAGE_KEY = 'mythforge_voxel_studio_projects_v2';
@@ -155,6 +159,7 @@ export function createDefaultMetadata(
     skeleton: null,
     animations: [],
     entity: null,
+    baseBodies: [],
     categoryData: resolveCategoryData(assetType),
     extensions: {},
   };
@@ -165,6 +170,7 @@ export interface CreateProjectOptions {
   assetType?: AssetCategoryId;
   studioMode?: StudioMode;
   entityType?: EntityTemplateId | null;
+  baseBodyPresetId?: BaseBodyPresetId | null;
 }
 
 export function createEmptyProject(
@@ -191,12 +197,27 @@ export function createEmptyProject(
   if (studioMode === 'entity' && entityType) {
     const template = getEntityTemplate(entityType);
     const components = template.createInitialComponents();
-    const groups = syncGroupsWithComponents([], components);
+    let groups = syncGroupsWithComponents([], components);
     const { joints, skeleton } = buildSkeletonFromComponents(components);
     const anchors = template.createInitialAnchors();
-    const initialVoxels = template.createInitialVoxels
+    let initialVoxels = template.createInitialVoxels
       ? template.createInitialVoxels(DEFAULT_MATERIAL_ID)
       : [];
+    const baseBodies: MfsBaseBodyRecord[] = [];
+
+    if (opts.baseBodyPresetId) {
+      const builtBody = buildBaseBodyBlocksAndGroups({
+        presetId: opts.baseBodyPresetId,
+        materialId: DEFAULT_MATERIAL_ID,
+        layerId: baseMeta.layers[0]?.id,
+        existingGroups: groups,
+        components,
+        preserveExisting: false,
+      });
+      initialVoxels = builtBody.blocks;
+      groups = syncGroupsWithComponents([...groups, ...builtBody.newGroups], components);
+      baseBodies.push(builtBody.record);
+    }
 
     return {
       format: MFS_FORMAT_ID,
@@ -216,6 +237,7 @@ export function createEmptyProject(
         anchors,
         joints,
         skeleton,
+        baseBodies,
         entity: {
           studioMode: 'entity',
           entityType,
@@ -266,6 +288,7 @@ export function buildMfsProject(params: {
   joints?: MfsJoint[];
   skeleton?: MfsSkeleton | null;
   entity?: MfsEntityData | null;
+  baseBodies?: MfsBaseBodyRecord[];
   categoryData?: CategorySpecificData;
   existingMetadata?: Partial<MfsMetadata>;
 }): MfsProjectFile {
@@ -322,6 +345,12 @@ export function buildMfsProject(params: {
       ? existing.anchors.map(cloneAnchorPoint)
       : baseMeta.anchors;
 
+  const baseBodies = Array.isArray(params.baseBodies)
+    ? params.baseBodies.map((b) => ({ ...b }))
+    : Array.isArray(existing?.baseBodies)
+      ? existing.baseBodies.map((b) => ({ ...b }))
+      : [];
+
   return {
     format: MFS_FORMAT_ID,
     version: MFS_FORMAT_VERSION,
@@ -355,6 +384,7 @@ export function buildMfsProject(params: {
       anchors,
       joints,
       skeleton,
+      baseBodies,
       entity: entityData
         ? {
             studioMode: entityData.studioMode,
@@ -779,6 +809,17 @@ export function parseMfsFileWithInfo(rawText: string): ParseMfsResult {
     if (typeof raw.secondaryWeight === 'number' && Number.isFinite(raw.secondaryWeight)) {
       block.secondaryWeight = Math.max(0, Math.min(1, raw.secondaryWeight));
     }
+    if (raw.faces && typeof raw.faces === 'object') {
+      const cleanFaces = sanitizeBlockFaces(raw.faces as Record<string, unknown>);
+      if (cleanFaces) {
+        block.faces = cleanFaces;
+      }
+    }
+    if (raw.baseBodyId === null) {
+      block.baseBodyId = null;
+    } else if (typeof raw.baseBodyId === 'string' && raw.baseBodyId.trim()) {
+      block.baseBodyId = raw.baseBodyId.trim();
+    }
 
     if (hasBlockTransform(block)) {
       if (!isFreeTransformedBlockWithinBounds(block)) continue;
@@ -829,6 +870,33 @@ export function parseMfsFileWithInfo(rawText: string): ParseMfsResult {
       }
     : null;
 
+  const baseBodies: MfsBaseBodyRecord[] = Array.isArray(rawMeta.baseBodies)
+    ? rawMeta.baseBodies
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          instanceId:
+            typeof item.instanceId === 'string' && item.instanceId.trim()
+              ? item.instanceId.trim()
+              : `bb_${Math.random().toString(36).slice(2, 8)}`,
+          presetId:
+            typeof item.presetId === 'string' && item.presetId.trim()
+              ? item.presetId.trim()
+              : 'humanoid_basic',
+          archetypeId:
+            typeof item.archetypeId === 'string' && item.archetypeId.trim()
+              ? item.archetypeId.trim()
+              : 'humanoid',
+          name:
+            typeof item.name === 'string' && item.name.trim()
+              ? item.name.trim()
+              : 'Corpo-Base',
+          createdAt:
+            typeof item.createdAt === 'string' && item.createdAt
+              ? item.createdAt
+              : new Date().toISOString(),
+        }))
+    : [];
+
   const metadata: MfsMetadata = {
     targetGame:
       typeof rawMeta.targetGame === 'string' && rawMeta.targetGame.trim()
@@ -844,6 +912,7 @@ export function parseMfsFileWithInfo(rawText: string): ParseMfsResult {
     anchors: sanitizeAnchors(rawMeta.anchors, baseMeta.anchors),
     joints,
     skeleton,
+    baseBodies,
     animations: Array.isArray(rawMeta.animations)
       ? (rawMeta.animations as MfsMetadata['animations'])
       : [],

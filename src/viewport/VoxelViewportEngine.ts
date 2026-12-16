@@ -3,13 +3,17 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
+  BlockFaceId,
   BlockSize,
   CameraPreset,
   CameraProjectionMode,
   EntityComponent,
+  FaceSelectionKey,
   MfsAnchorPoint,
   MfsGroup,
   MfsMaterial,
+  PaintMode,
+  PaintSubTool,
   ToolId,
   TransformPivotMode,
   TransformSnapSettings,
@@ -61,6 +65,14 @@ import {
   SpatialOccupancyIndex,
 } from '../voxel/voxelMesher';
 import { createDefaultMaterials } from '../materials/materials';
+import { createProceduralTexture, normalizeTextureMapId } from '../materials/textures';
+import {
+  blockFaceIdToNormal,
+  decodeBatchKey,
+  getBlockFaceMaterialSlotKeys,
+  mirrorFaceIdAcrossX,
+  normalToBlockFaceId,
+} from '../voxel/facePaint';
 import {
   getGroupsBoundToComponent,
   orderComponentsTopologically,
@@ -84,6 +96,7 @@ export interface ViewportHitInfo {
   blockId: string | null;
   hitCell: VoxelCoord;
   faceNormal: VoxelCoord;
+  faceId?: BlockFaceId | null;
   isGround: boolean;
   isSkeletonSurface?: boolean;
   skeletonComponentId?: string | null;
@@ -309,6 +322,7 @@ export class VoxelViewportEngine {
   private articulatedMeshes: THREE.Mesh[] = [];
   private skeletonPickTargets: THREE.Mesh[] = [];
   private materialCache = new Map<string, THREE.MeshStandardMaterial>();
+  private proceduralTexCache = new Map<string, THREE.Texture>();
   private occupancyIndex: SpatialOccupancyIndex | null = null;
 
   private prevBlocks: BlockMap = new Map();
@@ -370,6 +384,18 @@ export class VoxelViewportEngine {
   private hoverMirrorEdgeMat: THREE.LineBasicMaterial;
   private faceIndicatorMesh: THREE.Mesh;
 
+  private faceQuadGeo: THREE.PlaneGeometry;
+  private faceQuadEdgeGeo: THREE.EdgesGeometry;
+  private faceHoverFillMat: THREE.MeshBasicMaterial;
+  private faceHoverEdgeMat: THREE.LineBasicMaterial;
+  private faceHoverPrimaryGroup: THREE.Group;
+  private faceHoverMirrorFillMat: THREE.MeshBasicMaterial;
+  private faceHoverMirrorEdgeMat: THREE.LineBasicMaterial;
+  private faceHoverMirrorGroup: THREE.Group;
+  private selectedFacesGroup = new THREE.Group();
+  private selectedFaceFillMat: THREE.MeshBasicMaterial;
+  private selectedFaceEdgeMat: THREE.LineBasicMaterial;
+
   private raycaster = new THREE.Raycaster();
   private pointerDownPos = { x: 0, y: 0, button: -1 };
   private lastHoverTime = 0;
@@ -385,6 +411,9 @@ export class VoxelViewportEngine {
   private snapMode: FaceSnapMode = 'cursor';
   private symmetryX = false;
   private selectedIds: string[] = [];
+  private paintMode: PaintMode = 'face';
+  private paintSubTool: PaintSubTool = 'brush';
+  private selectedFaces: FaceSelectionKey[] = [];
   private currentHover: ViewportHitInfo | null = null;
 
   private frameId = 0;
@@ -596,6 +625,65 @@ export class VoxelViewportEngine {
     this.faceIndicatorMesh.raycast = () => {};
     this.faceIndicatorMesh.visible = false;
     this.scene.add(this.faceIndicatorMesh);
+
+    this.faceQuadGeo = new THREE.PlaneGeometry(1, 1);
+    this.faceQuadEdgeGeo = new THREE.EdgesGeometry(this.faceQuadGeo);
+
+    this.faceHoverFillMat = new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.faceHoverEdgeMat = new THREE.LineBasicMaterial({ color: 0xffffff });
+    this.faceHoverPrimaryGroup = new THREE.Group();
+    const fPrimaryFill = new THREE.Mesh(this.faceQuadGeo, this.faceHoverFillMat);
+    fPrimaryFill.raycast = () => {};
+    const fPrimaryEdge = new THREE.LineSegments(this.faceQuadEdgeGeo, this.faceHoverEdgeMat);
+    fPrimaryEdge.raycast = () => {};
+    this.faceHoverPrimaryGroup.add(fPrimaryFill, fPrimaryEdge);
+    this.faceHoverPrimaryGroup.renderOrder = 18;
+    this.faceHoverPrimaryGroup.visible = false;
+    this.scene.add(this.faceHoverPrimaryGroup);
+
+    this.faceHoverMirrorFillMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.3,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.faceHoverMirrorEdgeMat = new THREE.LineBasicMaterial({ color: 0xfcd34d });
+    this.faceHoverMirrorGroup = new THREE.Group();
+    const fMirrorFill = new THREE.Mesh(this.faceQuadGeo, this.faceHoverMirrorFillMat);
+    fMirrorFill.raycast = () => {};
+    const fMirrorEdge = new THREE.LineSegments(this.faceQuadEdgeGeo, this.faceHoverMirrorEdgeMat);
+    fMirrorEdge.raycast = () => {};
+    this.faceHoverMirrorGroup.add(fMirrorFill, fMirrorEdge);
+    this.faceHoverMirrorGroup.renderOrder = 18;
+    this.faceHoverMirrorGroup.visible = false;
+    this.scene.add(this.faceHoverMirrorGroup);
+
+    this.selectedFaceFillMat = new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    this.selectedFaceEdgeMat = new THREE.LineBasicMaterial({ color: 0x67e8f9 });
+    this.selectedFacesGroup.renderOrder = 17;
+    this.scene.add(this.selectedFacesGroup);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.activeCamera);
@@ -922,20 +1010,42 @@ export class VoxelViewportEngine {
     return group;
   }
 
-  private getOrUpdateThreeMaterial(matDef: MfsMaterial): THREE.MeshStandardMaterial {
-    let mat = this.materialCache.get(matDef.id);
+  private resolveMapForTextureId(textureMapId?: string | null): THREE.Texture | null {
+    const texKey = normalizeTextureMapId(textureMapId);
+    if (texKey === 'none') return null;
+    if (!texKey || texKey === 'voxel_grid') return this.unitColorMap;
+    let cached = this.proceduralTexCache.get(texKey);
+    if (!cached) {
+      const created = createProceduralTexture(texKey, this.unitColorMap);
+      if (created) {
+        cached = created;
+        this.proceduralTexCache.set(texKey, created);
+      } else {
+        return this.unitColorMap;
+      }
+    }
+    return cached;
+  }
+
+  private getOrUpdateThreeMaterial(
+    matDef: MfsMaterial,
+    textureMapId?: string | null,
+  ): THREE.MeshStandardMaterial {
+    const texKey = normalizeTextureMapId(textureMapId);
+    const cacheKey = texKey === 'voxel_grid' ? matDef.id : `${matDef.id}@@${texKey}`;
+    let mat = this.materialCache.get(cacheKey);
     const isTransparent = matDef.opacity < 0.999;
 
     if (!mat) {
       mat = new THREE.MeshStandardMaterial({
         color: 0xffffff,
         vertexColors: true,
-        map: this.unitColorMap,
+        map: this.resolveMapForTextureId(texKey),
         bumpMap: this.unitBumpMap,
         bumpScale: 0.04,
         roughnessMap: this.unitRoughMap,
       });
-      this.materialCache.set(matDef.id, mat);
+      this.materialCache.set(cacheKey, mat);
     }
 
     mat.roughness = matDef.roughness;
@@ -949,6 +1059,31 @@ export class VoxelViewportEngine {
     mat.needsUpdate = true;
 
     return mat;
+  }
+
+  private getMaterialsForTransformedBlock(
+    blk: VoxelBlock,
+    materials: MfsMaterial[],
+  ): {
+    material: THREE.MeshStandardMaterial | THREE.MeshStandardMaterial[];
+    allOpaque: boolean;
+  } {
+    const { slots } = getBlockFaceMaterialSlotKeys(blk, materials);
+    const resolved = slots.map((slot) => {
+      const matDef = materials.find((m) => m.id === slot.materialId) ?? materials[0];
+      return {
+        matDef,
+        threeMat: this.getOrUpdateThreeMaterial(matDef, slot.textureMapId),
+      };
+    });
+    const allOpaque = resolved.every((item) => item.matDef.opacity >= 0.999);
+    if (resolved.length === 1) {
+      return { material: resolved[0].threeMat, allOpaque };
+    }
+    return {
+      material: resolved.map((item) => item.threeMat),
+      allOpaque,
+    };
   }
 
   private isArticulatedRenderActive(): boolean {
@@ -1016,15 +1151,16 @@ export class VoxelViewportEngine {
       if (!hasBlockTransform(blk) && !(extraIds && extraIds.has(blk.id))) continue;
       if (!this.isBlockVisible(blk, effectiveHiddenGroups)) continue;
 
-      const geo = buildTransformedBlockGeometry(blk);
-      const matDef =
-        materials.find((m) => m.id === blk.materialId) ?? materials[0];
-      const threeMat = this.getOrUpdateThreeMaterial(matDef);
+      const geo = buildTransformedBlockGeometry(blk, materials);
+      const { material: threeMat, allOpaque } = this.getMaterialsForTransformedBlock(
+        blk,
+        materials,
+      );
 
       const mesh = new THREE.Mesh(geo, threeMat);
-      mesh.castShadow = !this.isSoftwareGl && matDef.opacity >= 0.999;
+      mesh.castShadow = !this.isSoftwareGl && allOpaque;
       mesh.receiveShadow = !this.isSoftwareGl;
-      if (matDef.opacity < 0.999) {
+      if (!allOpaque) {
         mesh.renderOrder = 5;
       }
       mesh.userData.blockId = blk.id;
@@ -1115,7 +1251,7 @@ export class VoxelViewportEngine {
 
           const matDef =
             materials.find((m) => m.id === batch.materialId) ?? materials[0];
-          const threeMat = this.getOrUpdateThreeMaterial(matDef);
+          const threeMat = this.getOrUpdateThreeMaterial(matDef, batch.textureMapId);
 
           const mesh = new THREE.Mesh(geo, threeMat);
           mesh.castShadow = !this.isSoftwareGl && matDef.opacity >= 0.999;
@@ -1168,6 +1304,12 @@ export class VoxelViewportEngine {
     if (materialsChanged) {
       for (const m of params.materials) {
         this.getOrUpdateThreeMaterial(m);
+        const prefix = `${m.id}@@`;
+        for (const cachedKey of this.materialCache.keys()) {
+          if (cachedKey.startsWith(prefix)) {
+            this.getOrUpdateThreeMaterial(m, cachedKey.slice(prefix.length));
+          }
+        }
       }
     }
 
@@ -1190,6 +1332,7 @@ export class VoxelViewportEngine {
     this.updateActivePartHighlight();
     this.updateOverlays();
     this.updateSelectionVisual();
+    this.updateSelectedFacesVisual();
     this.updateHoverVisuals();
     this.syncTransformGizmo();
     this.requestRender();
@@ -1423,7 +1566,7 @@ export class VoxelViewportEngine {
 
             const matDef =
               this.materials.find((m) => m.id === batch.materialId) ?? this.materials[0];
-            const threeMat = this.getOrUpdateThreeMaterial(matDef);
+            const threeMat = this.getOrUpdateThreeMaterial(matDef, batch.textureMapId);
 
             const mesh = new THREE.Mesh(geo, threeMat);
             mesh.castShadow = !this.isSoftwareGl && matDef.opacity >= 0.999;
@@ -1438,15 +1581,16 @@ export class VoxelViewportEngine {
         // Also render free-transformed blocks bound to this component around its pivot
         for (const blk of visibleCompBlocks.values()) {
           if (!hasBlockTransform(blk)) continue;
-          const geo = buildTransformedBlockGeometry(blk);
-          const matDef =
-            this.materials.find((m) => m.id === blk.materialId) ?? this.materials[0];
-          const threeMat = this.getOrUpdateThreeMaterial(matDef);
+          const geo = buildTransformedBlockGeometry(blk, this.materials);
+          const { material: threeMat, allOpaque } = this.getMaterialsForTransformedBlock(
+            blk,
+            this.materials,
+          );
           const mesh = new THREE.Mesh(geo, threeMat);
-          mesh.castShadow = !this.isSoftwareGl && matDef.opacity >= 0.999;
+          mesh.castShadow = !this.isSoftwareGl && allOpaque;
           mesh.receiveShadow = !this.isSoftwareGl;
           mesh.userData.componentId = comp.id;
-          if (matDef.opacity < 0.999) mesh.renderOrder = 5;
+          if (!allOpaque) mesh.renderOrder = 5;
           const center = getBlockWorldCenter(blk);
           mesh.position.set(
             center.x - comp.pivot.x,
@@ -1497,17 +1641,22 @@ export class VoxelViewportEngine {
           geo.computeBoundingSphere();
           const matDef =
             this.materials.find((m) => m.id === batch.materialId) ?? this.materials[0];
-          const mesh = new THREE.Mesh(geo, this.getOrUpdateThreeMaterial(matDef));
+          const mesh = new THREE.Mesh(
+            geo,
+            this.getOrUpdateThreeMaterial(matDef, batch.textureMapId),
+          );
           this.articulatedRoot.add(mesh);
           this.articulatedMeshes.push(mesh);
         }
       }
       for (const blk of visibleUnassigned.values()) {
         if (!hasBlockTransform(blk)) continue;
-        const geo = buildTransformedBlockGeometry(blk);
-        const matDef =
-          this.materials.find((m) => m.id === blk.materialId) ?? this.materials[0];
-        const mesh = new THREE.Mesh(geo, this.getOrUpdateThreeMaterial(matDef));
+        const geo = buildTransformedBlockGeometry(blk, this.materials);
+        const { material: threeMat } = this.getMaterialsForTransformedBlock(
+          blk,
+          this.materials,
+        );
+        const mesh = new THREE.Mesh(geo, threeMat);
         mesh.position.copy(getBlockWorldCenter(blk));
         mesh.quaternion.copy(getBlockQuaternion(blk));
         mesh.scale.copy(getBlockScaleVector(blk));
@@ -2470,6 +2619,11 @@ export class VoxelViewportEngine {
         }
       }
 
+      if (this.selectedFaces.length > 0) {
+        const overrideMap = new Map(nextBlocks.map((b) => [b.id, b]));
+        this.updateSelectedFacesVisual(overrideMap);
+      }
+
       const primary = nextBlocks[0];
       const t = getBlockTransformOrIdentity(primary);
       this.callbacks.onBlockGizmoPreview?.({
@@ -2607,6 +2761,19 @@ export class VoxelViewportEngine {
     this.selectedIds = ids;
     this.updateSelectionVisual();
     this.syncTransformGizmo();
+    this.requestRender();
+  }
+
+  public setPaintConfig(config: {
+    paintMode: PaintMode;
+    paintSubTool: PaintSubTool;
+    selectedFaces: FaceSelectionKey[];
+  }) {
+    this.paintMode = config.paintMode;
+    this.paintSubTool = config.paintSubTool;
+    this.selectedFaces = config.selectedFaces;
+    this.updateSelectedFacesVisual();
+    this.updateHoverVisuals();
     this.requestRender();
   }
 
@@ -2924,11 +3091,98 @@ export class VoxelViewportEngine {
     );
   }
 
+  private positionFaceQuadOnBlock(
+    obj: THREE.Object3D,
+    block: VoxelBlock,
+    faceId: BlockFaceId,
+  ) {
+    const center = getBlockWorldCenter(block);
+    const quat = getBlockQuaternion(block);
+    const scl = getBlockScaleVector(block);
+    const effW = block.w * scl.x;
+    const effH = block.h * scl.y;
+    const effD = block.d * scl.z;
+
+    const normal = blockFaceIdToNormal(faceId);
+    const localOffset = new THREE.Vector3(
+      normal.x * (effW * 0.5 + 0.016),
+      normal.y * (effH * 0.5 + 0.016),
+      normal.z * (effD * 0.5 + 0.016),
+    ).applyQuaternion(quat);
+
+    obj.position.copy(center).add(localOffset);
+
+    let spanX = effW;
+    let spanY = effH;
+    const faceLocalQuat = new THREE.Quaternion();
+    switch (faceId) {
+      case 'px':
+        faceLocalQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+        spanX = effD;
+        spanY = effH;
+        break;
+      case 'nx':
+        faceLocalQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.PI / 2);
+        spanX = effD;
+        spanY = effH;
+        break;
+      case 'py':
+        faceLocalQuat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+        spanX = effW;
+        spanY = effD;
+        break;
+      case 'ny':
+        faceLocalQuat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+        spanX = effW;
+        spanY = effD;
+        break;
+      case 'pz':
+        spanX = effW;
+        spanY = effH;
+        break;
+      case 'nz':
+        faceLocalQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+        spanX = effW;
+        spanY = effH;
+        break;
+    }
+
+    obj.quaternion.copy(quat).multiply(faceLocalQuat);
+    obj.scale.set(Math.max(0.08, spanX * 0.96), Math.max(0.08, spanY * 0.96), 1);
+  }
+
+  private updateSelectedFacesVisual(overrideBlocks?: Map<string, VoxelBlock>) {
+    while (this.selectedFacesGroup.children.length > 0) {
+      this.selectedFacesGroup.remove(this.selectedFacesGroup.children[0]);
+    }
+    this.selectedFacesGroup.visible = this.showGeometry;
+    if (this.isArticulatedRenderActive() || !this.showGeometry || this.selectedFaces.length === 0) {
+      return;
+    }
+
+    const effectiveHidden = this.computeEffectiveHiddenGroups();
+    for (const item of this.selectedFaces) {
+      const blk = overrideBlocks?.get(item.blockId) ?? this.blockMap.get(item.blockId);
+      if (!blk || !this.isBlockVisible(blk, effectiveHidden)) continue;
+
+      const wrapper = new THREE.Group();
+      const fill = new THREE.Mesh(this.faceQuadGeo, this.selectedFaceFillMat);
+      fill.raycast = () => {};
+      const edge = new THREE.LineSegments(this.faceQuadEdgeGeo, this.selectedFaceEdgeMat);
+      edge.raycast = () => {};
+      wrapper.add(fill, edge);
+      this.positionFaceQuadOnBlock(wrapper, blk, item.face);
+      this.selectedFacesGroup.add(wrapper);
+    }
+  }
+
   private updateHoverVisuals() {
     if (this.workspaceMode !== 'sculpt') {
       this.hoverPrimaryGroup.visible = false;
       this.hoverMirrorGroup.visible = false;
       this.faceIndicatorMesh.visible = false;
+      this.faceHoverPrimaryGroup.visible = false;
+      this.faceHoverMirrorGroup.visible = false;
       return;
     }
 
@@ -2937,12 +3191,16 @@ export class VoxelViewportEngine {
       this.hoverPrimaryGroup.visible = false;
       this.hoverMirrorGroup.visible = false;
       this.faceIndicatorMesh.visible = false;
+      this.faceHoverPrimaryGroup.visible = false;
+      this.faceHoverMirrorGroup.visible = false;
       return;
     }
 
     const anchorBlock = hit.blockId ? this.blockMap.get(hit.blockId) ?? null : null;
 
     if (this.activeTool === 'build') {
+      this.faceHoverPrimaryGroup.visible = false;
+      this.faceHoverMirrorGroup.visible = false;
       const pos = computeFacePlacement({
         isGround: hit.isGround,
         hitCell: hit.hitCell,
@@ -3032,8 +3290,79 @@ export class VoxelViewportEngine {
     if (hit.isGround || !anchorBlock) {
       this.hoverPrimaryGroup.visible = false;
       this.hoverMirrorGroup.visible = false;
+      this.faceHoverPrimaryGroup.visible = false;
+      this.faceHoverMirrorGroup.visible = false;
       return;
     }
+
+    // Per-face hover highlight when painting faces, selecting faces, or erasing face paint
+    const showFaceOnlyHover =
+      this.activeTool === 'paint' &&
+      (this.paintSubTool === 'select_face' ||
+        this.paintSubTool === 'eraser' ||
+        this.paintMode === 'face' ||
+        this.paintMode === 'selection');
+
+    if (showFaceOnlyHover) {
+      this.hoverPrimaryGroup.visible = false;
+      this.hoverMirrorGroup.visible = false;
+
+      const hitFaceId =
+        hit.faceId ??
+        normalToBlockFaceId(hit.faceNormal.x, hit.faceNormal.y, hit.faceNormal.z);
+
+      const faceColorHex =
+        this.paintSubTool === 'eraser'
+          ? 0xef4444
+          : this.paintSubTool === 'select_face'
+            ? 0x22d3ee
+            : new THREE.Color(this.activeColor).getHex();
+
+      this.faceHoverFillMat.color.setHex(faceColorHex);
+      this.faceHoverEdgeMat.color.setHex(
+        this.paintSubTool === 'eraser' ? 0xfca5a5 : 0xffffff,
+      );
+      this.positionFaceQuadOnBlock(this.faceHoverPrimaryGroup, anchorBlock, hitFaceId);
+      this.faceHoverPrimaryGroup.visible = true;
+
+      if (this.symmetryX && this.paintSubTool !== 'select_face') {
+        const mirrorFace = mirrorFaceIdAcrossX(hitFaceId);
+        if (isCenteredOnSymmetryX(anchorBlock)) {
+          if (mirrorFace !== hitFaceId) {
+            this.faceHoverMirrorFillMat.color.setHex(faceColorHex);
+            this.faceHoverMirrorEdgeMat.color.setHex(0xfcd34d);
+            this.positionFaceQuadOnBlock(
+              this.faceHoverMirrorGroup,
+              anchorBlock,
+              mirrorFace,
+            );
+            this.faceHoverMirrorGroup.visible = true;
+          } else {
+            this.faceHoverMirrorGroup.visible = false;
+          }
+        } else {
+          const counter = findSymmetryCounterpart(this.blockMap, anchorBlock);
+          if (counter) {
+            this.faceHoverMirrorFillMat.color.setHex(faceColorHex);
+            this.faceHoverMirrorEdgeMat.color.setHex(0xfcd34d);
+            this.positionFaceQuadOnBlock(
+              this.faceHoverMirrorGroup,
+              counter,
+              mirrorFace,
+            );
+            this.faceHoverMirrorGroup.visible = true;
+          } else {
+            this.faceHoverMirrorGroup.visible = false;
+          }
+        }
+      } else {
+        this.faceHoverMirrorGroup.visible = false;
+      }
+      return;
+    }
+
+    this.faceHoverPrimaryGroup.visible = false;
+    this.faceHoverMirrorGroup.visible = false;
 
     const primaryColor =
       this.activeTool === 'erase'
@@ -3103,6 +3432,11 @@ export class VoxelViewportEngine {
     if (useVoxel && firstVoxel?.face) {
       const directBlockId = firstVoxel.object.userData.blockId as string | undefined;
       if (directBlockId) {
+        const localFaceId = normalToBlockFaceId(
+          firstVoxel.face.normal.x,
+          firstVoxel.face.normal.y,
+          firstVoxel.face.normal.z,
+        );
         _scratchNormalMat.getNormalMatrix(firstVoxel.object.matrixWorld);
         _scratchNormal
           .copy(firstVoxel.face.normal)
@@ -3125,6 +3459,7 @@ export class VoxelViewportEngine {
           blockId: directBlockId,
           hitCell: { x: cx, y: cy, z: cz },
           faceNormal: { x: nx, y: ny, z: nz },
+          faceId: localFaceId,
           isGround: false,
           isSkeletonSurface: false,
         };
@@ -3134,6 +3469,7 @@ export class VoxelViewportEngine {
         const nx = Math.round(firstVoxel.face.normal.x);
         const ny = Math.round(firstVoxel.face.normal.y);
         const nz = Math.round(firstVoxel.face.normal.z);
+        const localFaceId = normalToBlockFaceId(nx, ny, nz);
 
         const cx = Math.floor(firstVoxel.point.x - nx * 0.05);
         const cy = Math.floor(firstVoxel.point.y - ny * 0.05);
@@ -3145,6 +3481,7 @@ export class VoxelViewportEngine {
             blockId: occ.blockId,
             hitCell: { x: cx, y: cy, z: cz },
             faceNormal: { x: nx, y: ny, z: nz },
+            faceId: localFaceId,
             isGround: false,
             isSkeletonSurface: false,
           };
@@ -3462,6 +3799,7 @@ export class VoxelViewportEngine {
       (hit !== null &&
         prev !== null &&
         (hit.blockId !== prev.blockId ||
+          hit.faceId !== prev.faceId ||
           hit.skeletonComponentId !== prev.skeletonComponentId ||
           hit.isSkeletonSurface !== prev.isSkeletonSurface ||
           hit.hitCell.x !== prev.hitCell.x ||
@@ -3723,6 +4061,9 @@ export class VoxelViewportEngine {
     for (const mat of this.materialCache.values()) {
       mat.dispose();
     }
+    for (const tex of this.proceduralTexCache.values()) {
+      tex.dispose();
+    }
     this.unitColorMap.dispose();
     this.unitBumpMap.dispose();
     this.unitRoughMap.dispose();
@@ -3736,6 +4077,16 @@ export class VoxelViewportEngine {
     this.hoverPrimaryEdgeMat.dispose();
     this.hoverMirrorFillMat.dispose();
     this.hoverMirrorEdgeMat.dispose();
+    this.faceQuadGeo.dispose();
+    this.faceQuadEdgeGeo.dispose();
+    this.faceHoverFillMat.dispose();
+    this.faceHoverEdgeMat.dispose();
+    this.faceHoverMirrorFillMat.dispose();
+    this.faceHoverMirrorEdgeMat.dispose();
+    this.selectedFaceFillMat.dispose();
+    this.selectedFaceEdgeMat.dispose();
+    this.faceIndicatorMesh.geometry.dispose();
+    (this.faceIndicatorMesh.material as THREE.Material).dispose();
     for (const markerGroup of [this.pivotMarkerGroup, this.cursor3dGroup]) {
       markerGroup.traverse((obj) => {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
