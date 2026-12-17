@@ -12,6 +12,7 @@ import {
   Copy,
   CopyPlus,
   Crosshair,
+  Dices,
   Download,
   Eraser,
   Eye,
@@ -53,12 +54,15 @@ import type {
   BaseBodyPresetId,
   BlockSize,
   FaceUvConfig,
+  FavoriteBrushBlockTemplate,
   FillPreserveMode,
   MfsGroup,
   MfsLayer,
   MfsMaterial,
   PaintMode,
   PaintSubTool,
+  RandomBrushPlan,
+  RandomBrushSettings,
   ToolId,
   TransformPivotMode,
   TransformSpace,
@@ -69,6 +73,7 @@ import { getMaterialById } from '../materials/materials';
 import type { ColorStudioState } from '../materials/colorSystem';
 import { ColorStudioSection } from './ColorStudioSection';
 import { ContextualHelpPopover } from './ContextualHelpPopover';
+import { RandomBrushPanel } from './RandomBrushPanel';
 import {
   DEFAULT_FACE_UV,
   PROCEDURAL_TEXTURE_PRESETS,
@@ -212,6 +217,19 @@ export interface LeftToolPanelProps {
   onStartTutorial: (tutorialId: string) => void;
   onOpenLearningArticle: (articleId: string) => void;
   onOpenLearningCenter: () => void;
+  // Randomizer Brush
+  randomBrushSettings: RandomBrushSettings;
+  onRandomBrushSettingsChange: React.Dispatch<React.SetStateAction<RandomBrushSettings>>;
+  favoriteBrushBlocks: FavoriteBrushBlockTemplate[];
+  onAddSelectedBlockToBrushFavorites: () => void;
+  onRemoveBrushFavoriteBlock: (id: string) => void;
+  hasStagedRandomBrush: boolean;
+  randomBrushPreviewPlan: RandomBrushPlan | null;
+  onConfirmStagedRandomBrush: () => void;
+  onCancelStagedRandomBrush: () => void;
+  onRepeatLastRandomBrush: () => void;
+  canRepeatLastRandomBrush: boolean;
+  onGenerateNewRandomBrushSeed: () => void;
 }
 
 const CATEGORY_ICONS: Record<WorkspaceCategoryId, React.FC<{ className?: string }>> = {
@@ -300,6 +318,13 @@ const EDIT_BLOCK_TOOLS: Array<{
     shortcut: 'X',
     description: 'Espelhar bloco ou seleção no eixo X',
     icon: SplitSquareHorizontal,
+  },
+  {
+    id: 'random_brush',
+    label: 'Pincel Aleatório',
+    shortcut: 'N',
+    description: 'Aplicar blocos, remoções ou pinturas aleatórias sob o cursor 3D',
+    icon: Dices,
   },
 ];
 
@@ -433,6 +458,18 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
   onStartTutorial,
   onOpenLearningArticle,
   onOpenLearningCenter,
+  randomBrushSettings,
+  onRandomBrushSettingsChange,
+  favoriteBrushBlocks,
+  onAddSelectedBlockToBrushFavorites,
+  onRemoveBrushFavoriteBlock,
+  hasStagedRandomBrush,
+  randomBrushPreviewPlan,
+  onConfirmStagedRandomBrush,
+  onCancelStagedRandomBrush,
+  onRepeatLastRandomBrush,
+  canRepeatLastRandomBrush,
+  onGenerateNewRandomBrushSeed,
 }) => {
   const [newMatName, setNewMatName] = useState('');
   const [showNewMatForm, setShowNewMatForm] = useState(false);
@@ -674,6 +711,8 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
                         aria-pressed={isActive}
                         title={`${tool.label} (${tool.shortcut}) — ${tool.description}`}
                         className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-amber-500 ${
+                          tool.id === 'random_brush' ? 'col-span-2' : ''
+                        } ${
                           isActive
                             ? 'bg-amber-500/15 text-amber-300 border border-amber-500/45'
                             : 'text-slate-300 hover:bg-[#1d222e] border border-[#222836]'
@@ -809,8 +848,30 @@ export const LeftToolPanel: React.FC<LeftToolPanelProps> = ({
               </section>
             )}
 
-            {/* Contextual Options: Variable Block Dimensions (shown for Build or when not strictly in Select-only focus) */}
-            {activeTool !== 'select' && (
+            {/* Contextual Options: Randomizer Brush Panel */}
+            {activeTool === 'random_brush' && (
+              <RandomBrushPanel
+                settings={randomBrushSettings}
+                onChangeSettings={onRandomBrushSettingsChange}
+                favoriteBlocks={favoriteBrushBlocks}
+                onAddSelectedBlockToFavorites={onAddSelectedBlockToBrushFavorites}
+                onRemoveFavoriteBlock={onRemoveBrushFavoriteBlock}
+                materials={materials}
+                groups={groups}
+                activeColor={activeColor}
+                selectedBlocksCount={selectedBlocksCount}
+                hasStagedStroke={hasStagedRandomBrush}
+                previewPlan={randomBrushPreviewPlan}
+                onConfirmStaged={onConfirmStagedRandomBrush}
+                onCancelStaged={onCancelStagedRandomBrush}
+                onRepeatLast={onRepeatLastRandomBrush}
+                canRepeatLast={canRepeatLastRandomBrush}
+                onGenerateNewSeed={onGenerateNewRandomBrushSeed}
+              />
+            )}
+
+            {/* Contextual Options: Variable Block Dimensions (shown for Build or when not in Select/RandomBrush focus) */}
+            {activeTool !== 'select' && activeTool !== 'random_brush' && (
               <section
                 data-testid="contextual-dimensions-section"
                 className="p-2.5 border-b border-[#252b38] flex flex-col gap-2"

@@ -5,9 +5,11 @@ import {
   Box,
   BoxSelect,
   Camera,
+  Check,
   ChevronDown,
   ChevronRight,
   Crosshair,
+  Dices,
   Eye,
   EyeOff,
   GitBranch,
@@ -23,6 +25,7 @@ import {
   Scaling,
   Shapes,
   Unlock,
+  X,
 } from 'lucide-react';
 import type {
   BlockSize,
@@ -30,6 +33,8 @@ import type {
   CameraProjectionMode,
   FaceCellSelectionKey,
   MfsMaterial,
+  RandomBrushHitContext,
+  RandomBrushPlan,
   ToolId,
   TransformPivotMode,
   TransformSnapSettings,
@@ -140,6 +145,20 @@ interface ViewportAreaProps {
   onMarqueeSelect: (blockIds: string[], additive: boolean) => void;
   onClearBlockSelection: () => void;
   onSetCursor3d: (pos: Vector3Tuple) => void;
+  onRandomBrushStrokeStart?: (
+    hit: RandomBrushHitContext,
+    modifiers: { shiftKey: boolean; altKey: boolean },
+  ) => void;
+  onRandomBrushStrokeStep?: (
+    hit: RandomBrushHitContext,
+    modifiers: { shiftKey: boolean; altKey: boolean },
+  ) => void;
+  onRandomBrushStrokeEnd?: () => void;
+  onRandomBrushHoverContext?: (hit: RandomBrushHitContext | null) => void;
+  hasStagedRandomBrush?: boolean;
+  randomBrushPreviewPlan?: RandomBrushPlan | null;
+  onConfirmStagedRandomBrush?: () => void;
+  onCancelStagedRandomBrush?: () => void;
   tutorialHighlightId?: string | null;
   tutorialSecondaryIds?: string[];
   tutorialOverlay?: React.ReactNode;
@@ -221,6 +240,14 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
   onMarqueeSelect,
   onClearBlockSelection,
   onSetCursor3d,
+  onRandomBrushStrokeStart,
+  onRandomBrushStrokeStep,
+  onRandomBrushStrokeEnd,
+  onRandomBrushHoverContext,
+  hasStagedRandomBrush = false,
+  randomBrushPreviewPlan = null,
+  onConfirmStagedRandomBrush,
+  onCancelStagedRandomBrush,
   tutorialHighlightId = null,
   tutorialSecondaryIds,
   tutorialOverlay,
@@ -248,6 +275,10 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
     onMarqueeSelect,
     onClearBlockSelection,
     onSetCursor3d,
+    onRandomBrushStrokeStart,
+    onRandomBrushStrokeStep,
+    onRandomBrushStrokeEnd,
+    onRandomBrushHoverContext,
   });
   callbacksRef.current = {
     onViewportAction,
@@ -266,6 +297,10 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
     onMarqueeSelect,
     onClearBlockSelection,
     onSetCursor3d,
+    onRandomBrushStrokeStart,
+    onRandomBrushStrokeStep,
+    onRandomBrushStrokeEnd,
+    onRandomBrushHoverContext,
   };
 
   const initialRef = useRef({
@@ -319,6 +354,14 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
       onClearBlockSelection: () =>
         callbacksRef.current.onClearBlockSelection(),
       onSetCursor3d: (pos) => callbacksRef.current.onSetCursor3d(pos),
+      onRandomBrushStrokeStart: (hit, modifiers) =>
+        callbacksRef.current.onRandomBrushStrokeStart?.(hit, modifiers),
+      onRandomBrushStrokeStep: (hit, modifiers) =>
+        callbacksRef.current.onRandomBrushStrokeStep?.(hit, modifiers),
+      onRandomBrushStrokeEnd: () =>
+        callbacksRef.current.onRandomBrushStrokeEnd?.(),
+      onRandomBrushHoverContext: (hit) =>
+        callbacksRef.current.onRandomBrushHoverContext?.(hit),
     });
 
     engine.syncSceneData({
@@ -360,7 +403,9 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
       <div
         ref={mountRef}
         data-testid="voxel-viewport-container"
-        className="w-full h-full cursor-crosshair"
+        className={`w-full h-full ${
+          activeTool === 'random_brush' ? 'cursor-cell' : 'cursor-crosshair'
+        }`}
       />
 
       {/* Camera & Projection Toolbar (top-left, solid surface, zero backdrop-blur) */}
@@ -1066,6 +1111,63 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
         </div>
       )}
 
+      {/* Staged Random Brush Preview Confirm / Cancel Banner */}
+      {activeTool === 'random_brush' && hasStagedRandomBrush && (
+        <div
+          data-testid="random-brush-confirm-hud"
+          className="absolute bottom-16 left-1/2 -translate-x-1/2 z-10 flex flex-wrap items-center gap-2.5 bg-[#161a22]/95 border border-amber-500/50 rounded px-3 py-1.5 text-xs text-slate-100 shadow-xl select-none"
+        >
+          <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
+            <Dices className="w-3.5 h-3.5" />
+            <span>Pré-visualização do Pincel</span>
+          </span>
+          {randomBrushPreviewPlan && (
+            <span className="font-mono-tabular text-[11px] text-slate-300">
+              {[
+                randomBrushPreviewPlan.addBlocks.length > 0
+                  ? `+${randomBrushPreviewPlan.addBlocks.length} bl.`
+                  : null,
+                randomBrushPreviewPlan.removeBlockIds.length > 0
+                  ? `-${randomBrushPreviewPlan.removeBlockIds.length} bl.`
+                  : null,
+                randomBrushPreviewPlan.paintBlocks.length +
+                  randomBrushPreviewPlan.paintFaces.length +
+                  randomBrushPreviewPlan.paintCells.length >
+                0
+                  ? `${
+                      randomBrushPreviewPlan.paintBlocks.length +
+                      randomBrushPreviewPlan.paintFaces.length +
+                      randomBrushPreviewPlan.paintCells.length
+                    } pint.`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || 'Nenhum alvo na área'}
+            </span>
+          )}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="btn-confirm-random-brush"
+              onClick={onConfirmStagedRandomBrush}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors"
+            >
+              <Check className="w-3 h-3" />
+              <span>Confirmar (Enter)</span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-cancel-random-brush"
+              onClick={onCancelStagedRandomBrush}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-[#1e2430] hover:bg-[#2a3142] text-slate-300 border border-[#2e3647] transition-colors"
+            >
+              <X className="w-3 h-3" />
+              <span>Cancelar (Esc)</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Axes & Navigation Legend (bottom-left) */}
       <div className="pointer-events-none absolute bottom-14 2xl:bottom-3 left-3 z-10 flex items-center gap-3 bg-[#161a22]/90 border border-[#252c3a] rounded px-2.5 py-1 text-xs text-slate-400 select-none">
         <span className="font-mono-tabular flex items-center gap-2">
@@ -1074,11 +1176,17 @@ export const ViewportArea: React.FC<ViewportAreaProps> = ({
           <span className="text-blue-400 font-semibold">+Z</span>
         </span>
         <span aria-hidden="true">·</span>
-        <span>
-          Arrastar: Girar · Botão Direito: Mover · Roda: Zoom · Shift+Clique/Arrastar:
-          Multi
-          {selectedCount > 0 ? ` (${selectedCount} sel.)` : ''}
-        </span>
+        {activeTool === 'random_brush' ? (
+          <span>
+            Clique/Arrastar: Aplicar pincel · Botão Direito: Girar/Mover · Roda: Zoom
+          </span>
+        ) : (
+          <span>
+            Arrastar: Girar · Botão Direito: Mover · Roda: Zoom · Shift+Clique/Arrastar:
+            Multi
+            {selectedCount > 0 ? ` (${selectedCount} sel.)` : ''}
+          </span>
+        )}
       </div>
 
       {tutorialOverlay}

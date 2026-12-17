@@ -16,6 +16,12 @@ import type {
   MfsMaterial,
   PaintMode,
   PaintSubTool,
+  RandomBrushHitContext,
+  RandomBrushOperationId,
+  RandomBrushPlan,
+  RandomBrushStrokeMode,
+  RandomBrushSymmetry,
+  RandomBrushUnitMode,
   ToolId,
   TransformPivotMode,
   TransformSnapSettings,
@@ -26,6 +32,11 @@ import type {
   VoxelCoord,
   WorkspaceMode,
 } from '../types/voxel';
+import {
+  computeEffectiveBrushRadius,
+  expandSymmetryAxes,
+  reflectPointAcrossAxes,
+} from '../voxel/randomBrush';
 import {
   applyRotationDeltaAroundPivot,
   applyScaleDeltaAroundPivot,
@@ -178,6 +189,16 @@ export interface ViewportCallbacks {
   onMarqueeSelect?: (blockIds: string[], additive: boolean) => void;
   onClearBlockSelection?: () => void;
   onSetCursor3d?: (pos: Vector3Tuple) => void;
+  onRandomBrushStrokeStart?: (
+    hit: RandomBrushHitContext,
+    modifiers: { shiftKey: boolean; altKey: boolean },
+  ) => void;
+  onRandomBrushStrokeStep?: (
+    hit: RandomBrushHitContext,
+    modifiers: { shiftKey: boolean; altKey: boolean },
+  ) => void;
+  onRandomBrushStrokeEnd?: () => void;
+  onRandomBrushHoverContext?: (hit: RandomBrushHitContext | null) => void;
 }
 
 // Pre-allocated scratch helpers (zero GC inside render/raycast loops)
@@ -474,6 +495,33 @@ export class VoxelViewportEngine {
   private showCellGrid = true;
   private currentHover: ViewportHitInfo | null = null;
 
+  // Randomizer Brush state, 3D cursor & live preview
+  private randomBrushOperation: RandomBrushOperationId = 'place';
+  private randomBrushRadius = 3;
+  private randomBrushUnitMode: RandomBrushUnitMode = 'world';
+  private randomBrushStrokeMode: RandomBrushStrokeMode = 'continuous';
+  private randomBrushStrokeSpacing = 1.5;
+  private randomBrushStrokeFrequencyMs = 90;
+  private randomBrushSymmetry: RandomBrushSymmetry = {
+    mirrorX: false,
+    mirrorY: false,
+    mirrorZ: false,
+    center: { x: 0, y: 0, z: 0 },
+  };
+  private randomBrushCursorGroup = new THREE.Group();
+  private randomBrushPreviewGroup = new THREE.Group();
+  private randomBrushMirrorMarkersGroup = new THREE.Group();
+  private randomBrushSphereGeo: THREE.SphereGeometry;
+  private randomBrushRingGeo: THREE.RingGeometry;
+  private randomBrushSphereMat: THREE.MeshBasicMaterial;
+  private randomBrushRingMat: THREE.MeshBasicMaterial;
+  private randomBrushPreviewPlan: RandomBrushPlan | null = null;
+  private randomBrushStrokeActive = false;
+  private randomBrushShift = false;
+  private randomBrushAlt = false;
+  private lastRandomBrushStepPoint: THREE.Vector3 | null = null;
+  private lastRandomBrushStepTime = 0;
+
   private frameId = 0;
   private renderBusy = false;
   private renderDirty = false;
@@ -555,6 +603,13 @@ export class VoxelViewportEngine {
       this.cameraAnimating = false;
     });
     this.controls.addEventListener('change', () => {
+      if (
+        this.activeTool === 'random_brush' &&
+        this.randomBrushUnitMode === 'screen' &&
+        this.currentHover
+      ) {
+        this.updateRandomBrushCursorVisuals();
+      }
       this.requestRender();
     });
 
@@ -814,6 +869,50 @@ export class VoxelViewportEngine {
     this.selectedCellEdgeMat = new THREE.LineBasicMaterial({ color: 0x7dd3fc });
     this.selectedCellsGroup.renderOrder = 20;
     this.scene.add(this.selectedCellsGroup);
+
+    // Randomizer Brush cursor sphere, surface ring, symmetry indicators & preview group
+    this.randomBrushSphereGeo = new THREE.SphereGeometry(1, 24, 16);
+    this.randomBrushRingGeo = new THREE.RingGeometry(0.94, 1.0, 48);
+    this.randomBrushSphereMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.randomBrushRingMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const rbSphereMesh = new THREE.Mesh(
+      this.randomBrushSphereGeo,
+      this.randomBrushSphereMat,
+    );
+    rbSphereMesh.name = 'rbSphere';
+    rbSphereMesh.raycast = () => {};
+    const rbRingMesh = new THREE.Mesh(
+      this.randomBrushRingGeo,
+      this.randomBrushRingMat,
+    );
+    rbRingMesh.name = 'rbRing';
+    rbRingMesh.raycast = () => {};
+    const rbCenterGeo = new THREE.SphereGeometry(0.1, 10, 10);
+    const rbCenterMesh = new THREE.Mesh(rbCenterGeo, this.randomBrushRingMat);
+    rbCenterMesh.name = 'rbCenter';
+    rbCenterMesh.raycast = () => {};
+    this.randomBrushCursorGroup.add(rbSphereMesh, rbRingMesh, rbCenterMesh);
+    this.randomBrushCursorGroup.renderOrder = 22;
+    this.randomBrushCursorGroup.visible = false;
+    this.scene.add(this.randomBrushCursorGroup);
+
+    this.randomBrushMirrorMarkersGroup.renderOrder = 22;
+    this.scene.add(this.randomBrushMirrorMarkersGroup);
+
+    this.randomBrushPreviewGroup.renderOrder = 23;
+    this.scene.add(this.randomBrushPreviewGroup);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.activeCamera);
@@ -2987,6 +3086,7 @@ export class VoxelViewportEngine {
 
   public setTool(tool: ToolId) {
     this.activeTool = tool;
+    this.randomBrushPreviewGroup.visible = tool === 'random_brush';
     this.updateHoverVisuals();
     this.syncTransformGizmo();
     this.requestRender();
@@ -3052,6 +3152,324 @@ export class VoxelViewportEngine {
     this.updateSelectedCellsVisual();
     this.updateHoverVisuals();
     this.requestRender();
+  }
+
+  public setRandomBrushConfig(config: {
+    operation: RandomBrushOperationId;
+    radius: number;
+    unitMode: RandomBrushUnitMode;
+    strokeMode: RandomBrushStrokeMode;
+    strokeSpacing: number;
+    strokeFrequencyMs: number;
+    symmetry: RandomBrushSymmetry;
+  }) {
+    this.randomBrushOperation = config.operation;
+    this.randomBrushRadius = config.radius;
+    this.randomBrushUnitMode = config.unitMode;
+    this.randomBrushStrokeMode = config.strokeMode;
+    this.randomBrushStrokeSpacing = config.strokeSpacing;
+    this.randomBrushStrokeFrequencyMs = config.strokeFrequencyMs;
+    this.randomBrushSymmetry = {
+      ...config.symmetry,
+      center: { ...config.symmetry.center },
+    };
+    this.updateHoverVisuals();
+    this.requestRender();
+  }
+
+  public setRandomBrushPreviewPlan(plan: RandomBrushPlan | null) {
+    this.randomBrushPreviewPlan = plan;
+    this.rebuildRandomBrushPreviewVisuals();
+    this.requestRender();
+  }
+
+  private computeBrushCameraMetrics(anchorPoint: Vector3Tuple) {
+    const dist = this.activeCamera.position.distanceTo(
+      new THREE.Vector3(anchorPoint.x, anchorPoint.y, anchorPoint.z),
+    );
+    return {
+      distance: dist,
+      fovDeg: this.perspectiveCamera.fov,
+      isOrthographic: this.activeCamera === this.orthographicCamera,
+      orthoHalfHeight: Math.abs(
+        this.orthographicCamera.top / Math.max(0.05, this.orthographicCamera.zoom),
+      ),
+    };
+  }
+
+  public buildRandomBrushHitContext(
+    hit: ViewportHitInfo | null,
+  ): RandomBrushHitContext | null {
+    if (!hit) return null;
+    const worldPoint: Vector3Tuple = hit.hitPoint
+      ? { ...hit.hitPoint }
+      : {
+          x: hit.hitCell.x + 0.5 + hit.faceNormal.x * 0.5,
+          y: hit.isGround ? 0 : hit.hitCell.y + 0.5 + hit.faceNormal.y * 0.5,
+          z: hit.hitCell.z + 0.5 + hit.faceNormal.z * 0.5,
+        };
+    const effectiveRadius = computeEffectiveBrushRadius(
+      this.randomBrushRadius,
+      this.randomBrushUnitMode,
+      this.computeBrushCameraMetrics(worldPoint),
+    );
+    return {
+      worldPoint,
+      faceNormal: { ...hit.faceNormal },
+      hitCell: { ...hit.hitCell },
+      blockId: hit.blockId,
+      faceId: hit.faceId ?? null,
+      isGround: hit.isGround,
+      effectiveRadius,
+    };
+  }
+
+  private rebuildRandomBrushPreviewVisuals() {
+    this.clearGroupDisposing(this.randomBrushPreviewGroup);
+    const plan = this.randomBrushPreviewPlan;
+    if (!plan || this.activeTool !== 'random_brush' || this.workspaceMode !== 'sculpt') {
+      return;
+    }
+
+    // 1. Preview blocks to place
+    for (const blk of plan.addBlocks) {
+      const center = getBlockWorldCenter(blk);
+      const quat = getBlockQuaternion(blk);
+      const scl = getBlockScaleVector(blk);
+      const w = blk.w * scl.x;
+      const h = blk.h * scl.y;
+      const d = blk.d * scl.z;
+
+      const mesh = new THREE.Mesh(
+        this.selectionUnitGeo,
+        new THREE.MeshBasicMaterial({
+          color: blk.color,
+          transparent: true,
+          opacity: 0.45,
+          depthWrite: false,
+        }),
+      );
+      mesh.position.copy(center);
+      mesh.quaternion.copy(quat);
+      mesh.scale.set(w, h, d);
+      mesh.raycast = () => {};
+
+      const edge = new THREE.LineSegments(
+        this.selectionUnitEdgeGeo,
+        new THREE.LineBasicMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0.85,
+        }),
+      );
+      edge.position.copy(center);
+      edge.quaternion.copy(quat);
+      edge.scale.set(w + 0.015, h + 0.015, d + 0.015);
+      edge.raycast = () => {};
+      this.randomBrushPreviewGroup.add(mesh, edge);
+    }
+
+    // 2. Preview blocks to remove
+    for (const id of plan.removeBlockIds) {
+      const blk = this.blockMap.get(id);
+      if (!blk) continue;
+      const center = getBlockWorldCenter(blk);
+      const quat = getBlockQuaternion(blk);
+      const scl = getBlockScaleVector(blk);
+      const w = blk.w * scl.x + 0.04;
+      const h = blk.h * scl.y + 0.04;
+      const d = blk.d * scl.z + 0.04;
+
+      const mesh = new THREE.Mesh(
+        this.selectionUnitGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xef4444,
+          transparent: true,
+          opacity: 0.36,
+          depthWrite: false,
+        }),
+      );
+      mesh.position.copy(center);
+      mesh.quaternion.copy(quat);
+      mesh.scale.set(w, h, d);
+      mesh.raycast = () => {};
+
+      const edge = new THREE.LineSegments(
+        this.selectionUnitEdgeGeo,
+        new THREE.LineBasicMaterial({ color: 0xfca5a5 }),
+      );
+      edge.position.copy(center);
+      edge.quaternion.copy(quat);
+      edge.scale.set(w + 0.02, h + 0.02, d + 0.02);
+      edge.raycast = () => {};
+      this.randomBrushPreviewGroup.add(mesh, edge);
+    }
+
+    // 3. Preview block-level paints
+    for (const pb of plan.paintBlocks) {
+      const blk = this.blockMap.get(pb.blockId);
+      if (!blk) continue;
+      const center = getBlockWorldCenter(blk);
+      const quat = getBlockQuaternion(blk);
+      const scl = getBlockScaleVector(blk);
+      const mesh = new THREE.Mesh(
+        this.selectionUnitGeo,
+        new THREE.MeshBasicMaterial({
+          color: pb.color,
+          transparent: true,
+          opacity: 0.55,
+          depthWrite: false,
+        }),
+      );
+      mesh.position.copy(center);
+      mesh.quaternion.copy(quat);
+      mesh.scale.set(blk.w * scl.x + 0.03, blk.h * scl.y + 0.03, blk.d * scl.z + 0.03);
+      mesh.raycast = () => {};
+      this.randomBrushPreviewGroup.add(mesh);
+    }
+
+    // 4. Preview per-face paints
+    const zForward = new THREE.Vector3(0, 0, 1);
+    for (const pf of plan.paintFaces) {
+      const nVec = new THREE.Vector3(pf.normal.x, pf.normal.y, pf.normal.z).normalize();
+      const quad = new THREE.Mesh(
+        this.faceQuadGeo,
+        new THREE.MeshBasicMaterial({
+          color: pf.color ?? '#22d3ee',
+          transparent: true,
+          opacity: 0.62,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      quad.position.set(
+        pf.worldCenter.x + nVec.x * 0.018,
+        pf.worldCenter.y + nVec.y * 0.018,
+        pf.worldCenter.z + nVec.z * 0.018,
+      );
+      quad.quaternion.setFromUnitVectors(zForward, nVec);
+      quad.scale.set(Math.max(0.05, pf.size.u * 0.96), Math.max(0.05, pf.size.v * 0.96), 1);
+      quad.raycast = () => {};
+      this.randomBrushPreviewGroup.add(quad);
+    }
+
+    // 5. Preview per-cell paints
+    for (const pc of plan.paintCells) {
+      const nVec = new THREE.Vector3(pc.normal.x, pc.normal.y, pc.normal.z).normalize();
+      const quad = new THREE.Mesh(
+        this.faceQuadGeo,
+        new THREE.MeshBasicMaterial({
+          color: pc.color,
+          transparent: true,
+          opacity: 0.72,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      quad.position.set(
+        pc.worldCenter.x + nVec.x * 0.016,
+        pc.worldCenter.y + nVec.y * 0.016,
+        pc.worldCenter.z + nVec.z * 0.016,
+      );
+      quad.quaternion.setFromUnitVectors(zForward, nVec);
+      quad.scale.set(
+        Math.max(0.02, pc.cellWidth * 0.92),
+        Math.max(0.02, pc.cellHeight * 0.92),
+        1,
+      );
+      quad.raycast = () => {};
+      this.randomBrushPreviewGroup.add(quad);
+    }
+  }
+
+  private updateRandomBrushCursorVisuals() {
+    this.clearGroupDisposing(this.randomBrushMirrorMarkersGroup);
+    if (
+      this.workspaceMode !== 'sculpt' ||
+      this.activeTool !== 'random_brush' ||
+      !this.currentHover
+    ) {
+      this.randomBrushCursorGroup.visible = false;
+      return;
+    }
+
+    const hitCtx = this.buildRandomBrushHitContext(this.currentHover);
+    if (!hitCtx) {
+      this.randomBrushCursorGroup.visible = false;
+      return;
+    }
+
+    const radius = hitCtx.effectiveRadius ?? this.randomBrushRadius;
+    const colorHex =
+      this.randomBrushOperation === 'remove'
+        ? 0xef4444
+        : this.randomBrushOperation === 'paint'
+          ? 0x22d3ee
+          : 0xf59e0b;
+    this.randomBrushSphereMat.color.setHex(colorHex);
+    this.randomBrushRingMat.color.setHex(colorHex);
+
+    const nVec = new THREE.Vector3(
+      hitCtx.faceNormal.x,
+      hitCtx.faceNormal.y,
+      hitCtx.faceNormal.z,
+    );
+    if (nVec.lengthSq() < 1e-6) nVec.set(0, 1, 0);
+    else nVec.normalize();
+
+    this.randomBrushCursorGroup.position.set(
+      hitCtx.worldPoint.x,
+      hitCtx.worldPoint.y,
+      hitCtx.worldPoint.z,
+    );
+    const rbSphere = this.randomBrushCursorGroup.getObjectByName('rbSphere');
+    if (rbSphere) {
+      rbSphere.scale.setScalar(radius);
+    }
+    const rbRing = this.randomBrushCursorGroup.getObjectByName('rbRing');
+    if (rbRing) {
+      rbRing.scale.setScalar(radius);
+      rbRing.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), nVec);
+      rbRing.position.copy(nVec).multiplyScalar(0.02);
+    }
+    this.randomBrushCursorGroup.visible = true;
+
+    // Render symmetry mirror brush indicators
+    const symAxes = expandSymmetryAxes(this.randomBrushSymmetry);
+    for (let i = 1; i < symAxes.length; i++) {
+      const { sx, sy, sz } = symAxes[i];
+      const mp = reflectPointAcrossAxes(
+        hitCtx.worldPoint,
+        this.randomBrushSymmetry.center,
+        sx,
+        sy,
+        sz,
+      );
+      const mNormal = new THREE.Vector3(
+        nVec.x * sx,
+        nVec.y * sy,
+        nVec.z * sz,
+      ).normalize();
+      const ring = new THREE.Mesh(
+        this.randomBrushRingGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xfcd34d,
+          transparent: true,
+          opacity: 0.65,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        }),
+      );
+      ring.position.set(
+        mp.x + mNormal.x * 0.02,
+        mp.y + mNormal.y * 0.02,
+        mp.z + mNormal.z * 0.02,
+      );
+      ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), mNormal);
+      ring.scale.setScalar(radius);
+      ring.raycast = () => {};
+      this.randomBrushMirrorMarkersGroup.add(ring);
+    }
   }
 
   public setFreeTransformConfig(config: {
@@ -3632,9 +4050,27 @@ export class VoxelViewportEngine {
       this.faceHoverMirrorGroup.visible = false;
       this.cellHoverPrimaryGroup.visible = false;
       this.cellHoverMirrorGroup.visible = false;
+      this.randomBrushCursorGroup.visible = false;
+      this.clearGroupDisposing(this.randomBrushMirrorMarkersGroup);
       this.updateCellGridOverlay(null, null);
       return;
     }
+
+    if (this.activeTool === 'random_brush') {
+      this.hoverPrimaryGroup.visible = false;
+      this.hoverMirrorGroup.visible = false;
+      this.faceIndicatorMesh.visible = false;
+      this.faceHoverPrimaryGroup.visible = false;
+      this.faceHoverMirrorGroup.visible = false;
+      this.cellHoverPrimaryGroup.visible = false;
+      this.cellHoverMirrorGroup.visible = false;
+      this.updateCellGridOverlay(null, null);
+      this.updateRandomBrushCursorVisuals();
+      return;
+    }
+
+    this.randomBrushCursorGroup.visible = false;
+    this.clearGroupDisposing(this.randomBrushMirrorMarkersGroup);
 
     const hit = this.currentHover;
     if (!hit) {
@@ -4153,7 +4589,7 @@ export class VoxelViewportEngine {
       };
     }
 
-    if (this.activeTool === 'build') {
+    if (this.activeTool === 'build' || this.activeTool === 'random_brush') {
       const hitPlane = this.raycaster.ray.intersectPlane(_groundPlane, _planeHitPoint);
       if (hitPlane) {
         const gx = Math.floor(_planeHitPoint.x);
@@ -4168,6 +4604,11 @@ export class VoxelViewportEngine {
             blockId: null,
             hitCell: { x: gx, y: 0, z: gz },
             faceNormal: { x: 0, y: 1, z: 0 },
+            hitPoint: {
+              x: _planeHitPoint.x,
+              y: 0,
+              z: _planeHitPoint.z,
+            },
             isGround: true,
             isSkeletonSurface: false,
           };
@@ -4426,11 +4867,53 @@ export class VoxelViewportEngine {
     this.callbacks.onCellStrokeEnd?.(subTool, cells, { shiftKey });
   }
 
+  private finishActiveRandomBrushStroke() {
+    if (!this.randomBrushStrokeActive) return;
+    this.randomBrushStrokeActive = false;
+    this.lastRandomBrushStepPoint = null;
+    this.controls.enabled = true;
+    this.callbacks.onRandomBrushStrokeEnd?.();
+  }
+
   private onPointerDown = (e: PointerEvent) => {
     this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
 
     const gizmoActive =
       this.transformControls.dragging || this.transformControls.axis !== null;
+
+    // Randomizer Brush click / continuous stroke start
+    if (
+      e.button === 0 &&
+      !e.altKey &&
+      !gizmoActive &&
+      this.workspaceMode === 'sculpt' &&
+      this.activeTool === 'random_brush'
+    ) {
+      const hit = this.computeHit(e.clientX, e.clientY);
+      const hitCtx = this.buildRandomBrushHitContext(hit);
+      if (hit && hitCtx) {
+        this.randomBrushStrokeActive = true;
+        this.randomBrushShift = e.shiftKey;
+        this.randomBrushAlt = e.altKey;
+        this.lastRandomBrushStepPoint = new THREE.Vector3(
+          hitCtx.worldPoint.x,
+          hitCtx.worldPoint.y,
+          hitCtx.worldPoint.z,
+        );
+        this.lastRandomBrushStepTime = performance.now();
+        this.controls.enabled = false;
+        this.currentHover = hit;
+        this.updateHoverVisuals();
+        this.callbacks.onHoverChange(hit);
+        this.callbacks.onRandomBrushHoverContext?.(hitCtx);
+        this.callbacks.onRandomBrushStrokeStart?.(hitCtx, {
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+        });
+        this.requestRender();
+        return;
+      }
+    }
 
     // Direct cell-stroke drag painting / erasing / cell-selection on block surface
     if (
@@ -4486,6 +4969,40 @@ export class VoxelViewportEngine {
   };
 
   private onPointerMove = (e: PointerEvent) => {
+    if (this.randomBrushStrokeActive) {
+      const hit = this.computeHit(e.clientX, e.clientY);
+      this.currentHover = hit;
+      this.updateHoverVisuals();
+      this.callbacks.onHoverChange(hit);
+      const hitCtx = this.buildRandomBrushHitContext(hit);
+      this.callbacks.onRandomBrushHoverContext?.(hitCtx);
+      if (hitCtx && this.randomBrushStrokeMode === 'continuous') {
+        const now = performance.now();
+        const pt = new THREE.Vector3(
+          hitCtx.worldPoint.x,
+          hitCtx.worldPoint.y,
+          hitCtx.worldPoint.z,
+        );
+        const distOk =
+          !this.lastRandomBrushStepPoint ||
+          pt.distanceTo(this.lastRandomBrushStepPoint) >=
+            Math.max(0.15, this.randomBrushStrokeSpacing);
+        const timeOk =
+          now - this.lastRandomBrushStepTime >=
+          Math.max(16, this.randomBrushStrokeFrequencyMs);
+        if (distOk && timeOk) {
+          this.lastRandomBrushStepPoint = pt;
+          this.lastRandomBrushStepTime = now;
+          this.callbacks.onRandomBrushStrokeStep?.(hitCtx, {
+            shiftKey: this.randomBrushShift,
+            altKey: this.randomBrushAlt,
+          });
+        }
+      }
+      this.requestRender();
+      return;
+    }
+
     if (this.cellStrokeActive) {
       const hit = this.computeHit(e.clientX, e.clientY);
       this.currentHover = hit;
@@ -4520,6 +5037,7 @@ export class VoxelViewportEngine {
         this.currentHover = null;
         this.updateHoverVisuals();
         this.callbacks.onHoverChange(null);
+        this.callbacks.onRandomBrushHoverContext?.(null);
         this.requestRender();
       }
       return;
@@ -4527,14 +5045,28 @@ export class VoxelViewportEngine {
 
     const now = performance.now();
     const minInterval =
-      this.activeTool === 'paint' && this.paintMode === 'cell' ? 14 : 28;
+      this.activeTool === 'random_brush'
+        ? 24
+        : this.activeTool === 'paint' && this.paintMode === 'cell'
+          ? 14
+          : 28;
     if (now - this.lastHoverTime < minInterval) return;
     this.lastHoverTime = now;
 
     const hit = this.computeHit(e.clientX, e.clientY);
     const prev = this.currentHover;
+    const hitPointMoved =
+      this.activeTool === 'random_brush' &&
+      hit?.hitPoint &&
+      prev?.hitPoint &&
+      Math.hypot(
+        hit.hitPoint.x - prev.hitPoint.x,
+        hit.hitPoint.y - prev.hitPoint.y,
+        hit.hitPoint.z - prev.hitPoint.z,
+      ) > 0.08;
     const changed =
       (hit === null) !== (prev === null) ||
+      Boolean(hitPointMoved) ||
       (hit !== null &&
         prev !== null &&
         (hit.blockId !== prev.blockId ||
@@ -4555,11 +5087,21 @@ export class VoxelViewportEngine {
       this.currentHover = hit;
       this.updateHoverVisuals();
       this.callbacks.onHoverChange(hit);
+      if (this.activeTool === 'random_brush') {
+        this.callbacks.onRandomBrushHoverContext?.(
+          this.buildRandomBrushHitContext(hit),
+        );
+      }
       this.requestRender();
     }
   };
 
   private onPointerUp = (e: PointerEvent) => {
+    if (this.randomBrushStrokeActive) {
+      this.finishActiveRandomBrushStroke();
+      return;
+    }
+
     if (this.cellStrokeActive) {
       this.finishActiveCellStroke();
       return;
@@ -4651,6 +5193,9 @@ export class VoxelViewportEngine {
   };
 
   private onPointerLeave = () => {
+    if (this.randomBrushStrokeActive) {
+      this.finishActiveRandomBrushStroke();
+    }
     if (this.cellStrokeActive) {
       this.finishActiveCellStroke();
     }
@@ -4664,6 +5209,7 @@ export class VoxelViewportEngine {
       this.currentHover = null;
       this.updateHoverVisuals();
       this.callbacks.onHoverChange(null);
+      this.callbacks.onRandomBrushHoverContext?.(null);
       this.requestRender();
     }
   };
@@ -4861,6 +5407,14 @@ export class VoxelViewportEngine {
         }
       });
     }
+
+    this.clearGroupDisposing(this.randomBrushPreviewGroup);
+    this.clearGroupDisposing(this.randomBrushMirrorMarkersGroup);
+    this.clearGroupDisposing(this.randomBrushCursorGroup);
+    this.randomBrushSphereGeo.dispose();
+    this.randomBrushRingGeo.dispose();
+    this.randomBrushSphereMat.dispose();
+    this.randomBrushRingMat.dispose();
 
     this.renderer.dispose();
     if (el.parentElement === this.container) {

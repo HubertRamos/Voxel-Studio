@@ -204,6 +204,22 @@ export const TOOL_HELP_REGISTRY: Record<string, ToolContextualHelp> = {
     relatedTutorialId: 'tut_first_block',
     relatedArticleId: 'art_mod_create_blocks',
   },
+  random_brush: {
+    id: 'random_brush',
+    title: 'Pincel Aleatório',
+    category: 'Modelagem',
+    shortcut: 'N',
+    whatItDoes:
+      'Aplica variações controladas por semente ao redor do cursor 3D: posiciona blocos variados, esculpe remoções orgânicas ou pinta blocos, faces e células em lote.',
+    whenToUse:
+      'Para criar texturas naturais (pedra, madeira, musgo), desgaste orgânico, terrenos irregulares, armaduras gastas ou detalhes rápidos sem posicionar um bloco por vez.',
+    howToUse:
+      'Escolha a operação (Colocar, Remover ou Pintar), ajuste Raio, Intensidade, Distribuição e Seed, e clique ou arraste sobre o modelo ou piso na viewport 3D.',
+    practicalExample:
+      'Selecione Pintar → Célula com variação da cor base em pedra cinza e arraste sobre um muro para gerar tijolos e desgastes naturais instantaneamente.',
+    relatedTutorialId: 'tut_paint_cells',
+    relatedArticleId: 'art_mod_create_blocks',
+  },
   paint: {
     id: 'paint',
     title: 'Pintura de Superfície (Face, Células e Bloco)',

@@ -44,6 +44,7 @@ const TOOL_LABELS: Record<ToolId, string> = {
   merge: 'Unir',
   duplicate: 'Duplicar',
   mirror: 'Espelhar',
+  random_brush: 'Pincel Aleatório',
 };
 
 const PAINT_MODE_LABELS: Record<PaintMode, string> = {

@@ -400,6 +400,18 @@ export default function App() {
         tutorial.openLearningCenter('modules', articleId)
       }
       onOpenLearningCenter={() => tutorial.openLearningCenter('modules')}
+      randomBrushSettings={editor.randomBrushSettings}
+      onRandomBrushSettingsChange={editor.setRandomBrushSettings}
+      favoriteBrushBlocks={editor.favoriteBrushBlocks}
+      onAddSelectedBlockToBrushFavorites={editor.addSelectedBlockToBrushFavorites}
+      onRemoveBrushFavoriteBlock={editor.removeBrushFavoriteBlock}
+      hasStagedRandomBrush={editor.hasStagedRandomBrush}
+      randomBrushPreviewPlan={editor.randomBrushPreviewPlan}
+      onConfirmStagedRandomBrush={editor.confirmStagedRandomBrush}
+      onCancelStagedRandomBrush={editor.cancelStagedRandomBrush}
+      onRepeatLastRandomBrush={editor.repeatLastRandomBrush}
+      canRepeatLastRandomBrush={editor.canRepeatLastRandomBrush}
+      onGenerateNewRandomBrushSeed={editor.generateNewRandomBrushSeed}
     />
   );
 
@@ -655,6 +667,14 @@ export default function App() {
       onMarqueeSelect={editor.handleMarqueeSelect}
       onClearBlockSelection={editor.clearBlockSelection}
       onSetCursor3d={editor.setCursor3d}
+      onRandomBrushStrokeStart={editor.handleRandomBrushStrokeStart}
+      onRandomBrushStrokeStep={editor.handleRandomBrushStrokeStep}
+      onRandomBrushStrokeEnd={editor.handleRandomBrushStrokeEnd}
+      onRandomBrushHoverContext={editor.handleRandomBrushHoverContext}
+      hasStagedRandomBrush={editor.hasStagedRandomBrush}
+      randomBrushPreviewPlan={editor.randomBrushPreviewPlan}
+      onConfirmStagedRandomBrush={editor.confirmStagedRandomBrush}
+      onCancelStagedRandomBrush={editor.cancelStagedRandomBrush}
       tutorialHighlightId={
         showFloatingGuide ? activeEval?.skeletonHighlightId ?? null : null
       }

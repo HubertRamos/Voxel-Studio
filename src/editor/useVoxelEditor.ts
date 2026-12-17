@@ -17,6 +17,7 @@ import type {
   FaceCellSelectionKey,
   FaceSelectionKey,
   FaceUvConfig,
+  FavoriteBrushBlockTemplate,
   FillPreserveMode,
   GltfExportOptions,
   ImageExportOptions,
@@ -33,6 +34,9 @@ import type {
   MfsTransform,
   PaintMode,
   PaintSubTool,
+  RandomBrushHitContext,
+  RandomBrushPlan,
+  RandomBrushSettings,
   SavedProjectRecord,
   SpatialUnitConfig,
   StudioMode,
@@ -46,6 +50,15 @@ import type {
   VoxelCoord,
   WorkspaceMode,
 } from '../types/voxel';
+import {
+  applyRandomBrushPlan,
+  computeRandomBrushPlan,
+  createDefaultRandomBrushSettings,
+  DEFAULT_FAVORITE_BRUSH_BLOCKS,
+  generateInteractiveBrushSeed,
+  nextDeterministicSeed,
+  sanitizeBrushSeed,
+} from '../voxel/randomBrush';
 import {
   applyTranslationDeltaToBlocks,
   computeSelectionCenter,
@@ -313,6 +326,55 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   const cellStrokeAffectedCountRef = useRef<number>(0);
   const cellStrokeFirstSelectStepRef = useRef<boolean>(true);
 
+  // Randomizer Brush state & continuous drag batching refs
+  const [randomBrushSettings, setRandomBrushSettings] = useState<RandomBrushSettings>(() =>
+    createDefaultRandomBrushSettings(PRESET_PALETTE[7].hex),
+  );
+  const [favoriteBrushBlocks, setFavoriteBrushBlocks] = useState<
+    FavoriteBrushBlockTemplate[]
+  >(() => {
+    try {
+      const raw =
+        typeof window !== 'undefined' && window.localStorage
+          ? window.localStorage.getItem('mythforge_random_brush_favorites_v1')
+          : null;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // Fallback to defaults
+    }
+    return DEFAULT_FAVORITE_BRUSH_BLOCKS;
+  });
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(
+          'mythforge_random_brush_favorites_v1',
+          JSON.stringify(favoriteBrushBlocks),
+        );
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [favoriteBrushBlocks]);
+
+  const [randomBrushHoverContext, setRandomBrushHoverContext] =
+    useState<RandomBrushHitContext | null>(null);
+  const [stagedRandomBrushHit, setStagedRandomBrushHit] =
+    useState<RandomBrushHitContext | null>(null);
+  const [lastRandomBrushRun, setLastRandomBrushRun] = useState<{
+    hit: RandomBrushHitContext;
+    seedUsed: number;
+  } | null>(null);
+  const brushDragActiveRef = useRef<boolean>(false);
+  const brushDragChangedRef = useRef<boolean>(false);
+  const brushDragVisitedKeysRef = useRef<Set<string>>(new Set());
+  const brushDragSeedRef = useRef<number>(133742);
+  const brushDragLastHitRef = useRef<RandomBrushHitContext | null>(null);
+  const brushDragAffectedCountRef = useRef<number>(0);
+
   // Free 3D Block Transform state
   const [blockGizmoMode, setBlockGizmoMode] = useState<TransformToolMode>('translate');
   const [transformSpace, setTransformSpace] = useState<TransformSpace>('world');
@@ -423,6 +485,9 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     lockedGroupIds,
     hiddenGroupIds,
     lockedLayerIds,
+    hiddenLayerIds,
+    randomBrushSettings,
+    favoriteBrushBlocks,
   });
   stateRef.current = {
     blockMap,
@@ -459,6 +524,9 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     lockedGroupIds,
     hiddenGroupIds,
     lockedLayerIds,
+    hiddenLayerIds,
+    randomBrushSettings,
+    favoriteBrushBlocks,
   };
 
   const notifyStatus = useCallback((msg: string) => {
@@ -4771,6 +4839,373 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     [emitTutorialEvent, notifyStatus],
   );
 
+  // Randomizer Brush Planning, Execution & Atomic History Batching
+  const resolveRandomBrushEntityContext = useCallback(() => {
+    const s = stateRef.current;
+    const isEntityActive = s.studioMode === 'entity' && s.components.length > 0;
+    const activeComp =
+      isEntityActive && s.selectedComponentId
+        ? s.components.find((c) => c.id === s.selectedComponentId) ?? null
+        : null;
+    const activeSubGroup = isEntityActive
+      ? s.groups.find(
+          (g) => g.id === s.activeGroupId && isGroupBoundToComponent(g, activeComp),
+        ) ?? null
+      : null;
+    const effectiveGroupId = isEntityActive
+      ? activeSubGroup?.id ?? activeComp?.groupId ?? undefined
+      : s.activeGroupId ?? undefined;
+    return {
+      effectiveGroupId,
+      effectiveLayerId: s.activeLayerId,
+      activeJointComponentId:
+        isEntityActive && activeComp ? activeComp.id : undefined,
+    };
+  }, []);
+
+  const executeSingleRandomBrushStep = useCallback(
+    (
+      hitCtx: RandomBrushHitContext,
+      seedUsed: number,
+      excludeTargetKeys?: Set<string>,
+    ) => {
+      const s = stateRef.current;
+      const entityCtx = resolveRandomBrushEntityContext();
+      const plan = computeRandomBrushPlan({
+        map: s.blockMap,
+        hit: hitCtx,
+        settings: s.randomBrushSettings,
+        materials: s.materials,
+        colorStudio,
+        activeColor: s.activeColor,
+        activeMaterialId: s.activeMaterialId,
+        selectedIds: s.selectedIds,
+        favoriteBlocks: s.favoriteBrushBlocks,
+        activeGroupId: entityCtx.effectiveGroupId,
+        activeLayerId: entityCtx.effectiveLayerId,
+        activeJointComponentId: entityCtx.activeJointComponentId,
+        lockedGroups: s.lockedGroupIds,
+        lockedLayers: s.lockedLayerIds,
+        hiddenGroups: s.hiddenGroupIds,
+        hiddenLayers: s.hiddenLayerIds,
+        defaultCellCols: s.cellGridCols,
+        defaultCellRows: s.cellGridRows,
+        excludeTargetKeys,
+        seedOverride: seedUsed,
+      });
+      const result = applyRandomBrushPlan(s.blockMap, plan);
+      return { plan, result };
+    },
+    [colorStudio, resolveRandomBrushEntityContext],
+  );
+
+  const handleRandomBrushStrokeStart = useCallback(
+    (
+      hitCtx: RandomBrushHitContext,
+      _modifiers: { shiftKey: boolean; altKey: boolean },
+    ) => {
+      const s = stateRef.current;
+      if (s.randomBrushSettings.applyMode === 'confirm') {
+        setStagedRandomBrushHit(hitCtx);
+        notifyStatus(
+          'Prévia do Pincel Aleatório fixada. Clique em Confirmar (ou Enter) para aplicar.',
+        );
+        return;
+      }
+
+      brushDragActiveRef.current = true;
+      brushDragChangedRef.current = false;
+      brushDragVisitedKeysRef.current.clear();
+      brushDragAffectedCountRef.current = 0;
+      const startSeed = sanitizeBrushSeed(s.randomBrushSettings.seed);
+      brushDragSeedRef.current = startSeed;
+      brushDragLastHitRef.current = hitCtx;
+
+      const { result } = executeSingleRandomBrushStep(
+        hitCtx,
+        startSeed,
+        brushDragVisitedKeysRef.current,
+      );
+      if (result.changed) {
+        for (const k of result.touchedTargetKeys) {
+          brushDragVisitedKeysRef.current.add(k);
+        }
+        stateRef.current.blockMap = result.nextMap;
+        setBlockMap(result.nextMap);
+        brushDragChangedRef.current = true;
+        brushDragAffectedCountRef.current += result.affectedIds.length;
+      }
+    },
+    [executeSingleRandomBrushStep, notifyStatus],
+  );
+
+  const handleRandomBrushStrokeStep = useCallback(
+    (
+      hitCtx: RandomBrushHitContext,
+      _modifiers: { shiftKey: boolean; altKey: boolean },
+    ) => {
+      if (!brushDragActiveRef.current) return;
+      const s = stateRef.current;
+      if (s.randomBrushSettings.applyMode !== 'immediate') return;
+
+      const nextSeed = s.randomBrushSettings.lockSeed
+        ? sanitizeBrushSeed(s.randomBrushSettings.seed)
+        : nextDeterministicSeed(brushDragSeedRef.current);
+      brushDragSeedRef.current = nextSeed;
+      brushDragLastHitRef.current = hitCtx;
+
+      const { result } = executeSingleRandomBrushStep(
+        hitCtx,
+        nextSeed,
+        brushDragVisitedKeysRef.current,
+      );
+      if (result.changed) {
+        for (const k of result.touchedTargetKeys) {
+          brushDragVisitedKeysRef.current.add(k);
+        }
+        stateRef.current.blockMap = result.nextMap;
+        setBlockMap(result.nextMap);
+        brushDragChangedRef.current = true;
+        brushDragAffectedCountRef.current += result.affectedIds.length;
+      }
+    },
+    [executeSingleRandomBrushStep],
+  );
+
+  const handleRandomBrushStrokeEnd = useCallback(() => {
+    if (!brushDragActiveRef.current) return;
+    brushDragActiveRef.current = false;
+
+    const s = stateRef.current;
+    const lastHit = brushDragLastHitRef.current;
+    const lastSeed = brushDragSeedRef.current;
+    const changed = brushDragChangedRef.current;
+    brushDragChangedRef.current = false;
+    brushDragVisitedKeysRef.current.clear();
+
+    if (!changed) {
+      return;
+    }
+
+    const cleanedSelectedIds = s.selectedIds.filter((id) => s.blockMap.has(id));
+    const cleanedFaces = normalizeFaceSelectionKeys(
+      s.selectedFaces.filter((f) => s.blockMap.has(f.blockId)),
+    );
+    const syncedGroups =
+      s.components.length > 0
+        ? syncGroupsWithComponents(s.groups, s.components)
+        : s.groups;
+
+    setSelectedIds(cleanedSelectedIds);
+    setSelectedFaces(cleanedFaces);
+    setHistory((prev) =>
+      pushHistory(
+        prev,
+        s.blockMap,
+        syncedGroups,
+        s.layers,
+        s.materials,
+        cleanedSelectedIds,
+        s.components,
+        s.anchors,
+        cleanedFaces,
+        s.baseBodies,
+      ),
+    );
+    setIsDirty(true);
+    setAnalysisResult(null);
+    setAnalysisError(null);
+
+    if (lastHit) {
+      setLastRandomBrushRun({ hit: lastHit, seedUsed: lastSeed });
+    }
+    if (!s.randomBrushSettings.lockSeed) {
+      setRandomBrushSettings((prev) => ({
+        ...prev,
+        seed: nextDeterministicSeed(lastSeed),
+      }));
+    }
+    notifyStatus(
+      `Pincel Aleatório aplicado (${brushDragAffectedCountRef.current} alvo(s) atualizado(s)).`,
+    );
+    brushDragAffectedCountRef.current = 0;
+  }, [notifyStatus]);
+
+  const confirmStagedRandomBrush = useCallback(() => {
+    if (!stagedRandomBrushHit) {
+      notifyError('Nenhuma prévia pendente para confirmar.');
+      return;
+    }
+    const s = stateRef.current;
+    const seedUsed = sanitizeBrushSeed(s.randomBrushSettings.seed);
+    const { result } = executeSingleRandomBrushStep(stagedRandomBrushHit, seedUsed);
+    if (!result.changed) {
+      setStagedRandomBrushHit(null);
+      notifyError(result.summaryText);
+      return;
+    }
+    const nextSelectedIds = s.selectedIds.filter((id) => result.nextMap.has(id));
+    commitSceneMutation(
+      result.nextMap,
+      s.groups,
+      s.layers,
+      s.materials,
+      nextSelectedIds,
+    );
+    setLastRandomBrushRun({ hit: stagedRandomBrushHit, seedUsed });
+    setStagedRandomBrushHit(null);
+    if (!s.randomBrushSettings.lockSeed) {
+      setRandomBrushSettings((prev) => ({
+        ...prev,
+        seed: nextDeterministicSeed(seedUsed),
+      }));
+    }
+    notifyStatus(result.summaryText);
+  }, [
+    commitSceneMutation,
+    executeSingleRandomBrushStep,
+    notifyError,
+    notifyStatus,
+    stagedRandomBrushHit,
+  ]);
+
+  const cancelStagedRandomBrush = useCallback(() => {
+    setStagedRandomBrushHit(null);
+    notifyStatus('Prévia do Pincel Aleatório cancelada.');
+  }, [notifyStatus]);
+
+  const repeatLastRandomBrush = useCallback(() => {
+    const target =
+      lastRandomBrushRun ??
+      (randomBrushHoverContext
+        ? {
+            hit: randomBrushHoverContext,
+            seedUsed: sanitizeBrushSeed(stateRef.current.randomBrushSettings.seed),
+          }
+        : null);
+    if (!target) {
+      notifyError('Aplique o Pincel Aleatório pelo menos uma vez antes de repetir.');
+      return;
+    }
+    const s = stateRef.current;
+    const { result } = executeSingleRandomBrushStep(target.hit, target.seedUsed);
+    if (!result.changed) {
+      notifyError(result.summaryText);
+      return;
+    }
+    const nextSelectedIds = s.selectedIds.filter((id) => result.nextMap.has(id));
+    commitSceneMutation(
+      result.nextMap,
+      s.groups,
+      s.layers,
+      s.materials,
+      nextSelectedIds,
+    );
+    notifyStatus(`Última geração repetida (Seed ${target.seedUsed}): ${result.summaryText}`);
+  }, [
+    commitSceneMutation,
+    executeSingleRandomBrushStep,
+    lastRandomBrushRun,
+    notifyError,
+    notifyStatus,
+    randomBrushHoverContext,
+  ]);
+
+  const generateNewRandomBrushSeed = useCallback(() => {
+    const seed = generateInteractiveBrushSeed();
+    setRandomBrushSettings((prev) => ({ ...prev, seed }));
+    notifyStatus(`Nova seed gerada: ${seed}`);
+  }, [notifyStatus]);
+
+  const addSelectedBlockToBrushFavorites = useCallback(() => {
+    const s = stateRef.current;
+    const selected =
+      s.selectedIds.length > 0 ? s.blockMap.get(s.selectedIds[0]) ?? null : null;
+    const tpl: FavoriteBrushBlockTemplate = selected
+      ? {
+          id: `fav_blk_${Date.now().toString(36)}`,
+          name: `${selected.w}×${selected.h}×${selected.d}`,
+          w: selected.w,
+          h: selected.h,
+          d: selected.d,
+          color: selected.color,
+          materialId: selected.materialId,
+        }
+      : {
+          id: `fav_blk_${Date.now().toString(36)}`,
+          name: `${s.buildSize.w}×${s.buildSize.h}×${s.buildSize.d}`,
+          w: s.buildSize.w,
+          h: s.buildSize.h,
+          d: s.buildSize.d,
+          color: s.activeColor,
+          materialId: s.activeMaterialId,
+        };
+    setFavoriteBrushBlocks((prev) => [...prev, tpl]);
+    notifyStatus(`Bloco favorito salvo: ${tpl.name}`);
+  }, [notifyStatus]);
+
+  const removeBrushFavoriteBlock = useCallback((id: string) => {
+    setFavoriteBrushBlocks((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const liveRandomBrushPreviewPlan = useMemo<RandomBrushPlan | null>(() => {
+    if (activeTool !== 'random_brush' || workspaceMode !== 'sculpt') return null;
+    const anchorHit = stagedRandomBrushHit ?? randomBrushHoverContext;
+    if (!anchorHit) return null;
+    const isEntityActive = studioMode === 'entity' && components.length > 0;
+    const activeComp =
+      isEntityActive && selectedComponentId
+        ? components.find((c) => c.id === selectedComponentId) ?? null
+        : null;
+    return computeRandomBrushPlan({
+      map: blockMap,
+      hit: anchorHit,
+      settings: randomBrushSettings,
+      materials,
+      colorStudio,
+      activeColor,
+      activeMaterialId,
+      selectedIds,
+      favoriteBlocks: favoriteBrushBlocks,
+      activeGroupId: isEntityActive
+        ? activeComp?.groupId ?? undefined
+        : activeGroupId ?? undefined,
+      activeLayerId,
+      activeJointComponentId:
+        isEntityActive && activeComp ? activeComp.id : undefined,
+      lockedGroups: lockedGroupIds,
+      lockedLayers: lockedLayerIds,
+      hiddenGroups: hiddenGroupIds,
+      hiddenLayers: hiddenLayerIds,
+      defaultCellCols: cellGridCols,
+      defaultCellRows: cellGridRows,
+    });
+  }, [
+    activeColor,
+    activeGroupId,
+    activeLayerId,
+    activeMaterialId,
+    activeTool,
+    blockMap,
+    cellGridCols,
+    cellGridRows,
+    colorStudio,
+    components,
+    favoriteBrushBlocks,
+    hiddenGroupIds,
+    hiddenLayerIds,
+    lockedGroupIds,
+    lockedLayerIds,
+    materials,
+    randomBrushHoverContext,
+    randomBrushSettings,
+    selectedComponentId,
+    selectedIds,
+    stagedRandomBrushHit,
+    studioMode,
+    workspaceMode,
+  ]);
+
   const paintSelectedCells = useCallback(() => {
     if (effectiveSelectedCells.length === 0) {
       notifyError('Selecione uma ou mais células primeiro.');
@@ -5598,6 +6033,10 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
       }
 
       if (e.key === 'Escape') {
+        if (stagedRandomBrushHit) {
+          cancelStagedRandomBrush();
+          return;
+        }
         if (engineRef.current?.cancelActiveGizmoDrag()) {
           notifyStatus('Transformação 3D cancelada.');
           return;
@@ -5614,6 +6053,12 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           setSelectedIds([]);
           return;
         }
+      }
+
+      if (e.key === 'Enter' && stagedRandomBrushHit) {
+        e.preventDefault();
+        confirmStagedRandomBrush();
+        return;
       }
 
       if (!isMod && !e.altKey) {
@@ -5660,6 +6105,9 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
           case 'x':
             setActiveTool('mirror');
             break;
+          case 'n':
+            setActiveTool('random_brush');
+            break;
           case 'l':
             setTransformSpace((prev) => (prev === 'world' ? 'local' : 'world'));
             break;
@@ -5676,6 +6124,8 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    cancelStagedRandomBrush,
+    confirmStagedRandomBrush,
     deleteSelectedBlocks,
     duplicateSelected,
     frameModel,
@@ -5684,6 +6134,7 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     redo,
     saveLocalProject,
     selectTransformGizmoTool,
+    stagedRandomBrushHit,
     undo,
   ]);
 
@@ -5777,6 +6228,30 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
   useEffect(() => {
     engineRef.current?.setPivotMarker(transform.pivot, showPivot);
   }, [transform.pivot, showPivot]);
+
+  useEffect(() => {
+    engineRef.current?.setRandomBrushConfig({
+      operation: randomBrushSettings.operation,
+      radius: randomBrushSettings.radius,
+      unitMode: randomBrushSettings.unitMode,
+      strokeMode: randomBrushSettings.strokeMode,
+      strokeSpacing: randomBrushSettings.strokeSpacing,
+      strokeFrequencyMs: randomBrushSettings.strokeFrequencyMs,
+      symmetry: randomBrushSettings.symmetry,
+    });
+  }, [
+    randomBrushSettings.operation,
+    randomBrushSettings.radius,
+    randomBrushSettings.strokeFrequencyMs,
+    randomBrushSettings.strokeMode,
+    randomBrushSettings.strokeSpacing,
+    randomBrushSettings.symmetry,
+    randomBrushSettings.unitMode,
+  ]);
+
+  useEffect(() => {
+    engineRef.current?.setRandomBrushPreviewPlan(liveRandomBrushPreviewPlan);
+  }, [liveRandomBrushPreviewPlan]);
 
   useEffect(() => {
     engineRef.current?.syncEntityState({
@@ -5969,6 +6444,22 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     applyCellResolutionToSelectedFaces,
     applyCellResolutionToSelectedBlocks,
     fillSelectedBlocksAllFaces,
+    randomBrushSettings,
+    setRandomBrushSettings,
+    favoriteBrushBlocks,
+    addSelectedBlockToBrushFavorites,
+    removeBrushFavoriteBlock,
+    randomBrushPreviewPlan: liveRandomBrushPreviewPlan,
+    hasStagedRandomBrush: Boolean(stagedRandomBrushHit),
+    confirmStagedRandomBrush,
+    cancelStagedRandomBrush,
+    repeatLastRandomBrush,
+    canRepeatLastRandomBrush: Boolean(lastRandomBrushRun || randomBrushHoverContext),
+    generateNewRandomBrushSeed,
+    handleRandomBrushHoverContext: setRandomBrushHoverContext,
+    handleRandomBrushStrokeStart,
+    handleRandomBrushStrokeStep,
+    handleRandomBrushStrokeEnd,
     baseBodies,
     addBaseBodyToProject,
     removeBaseBodyGeometry,

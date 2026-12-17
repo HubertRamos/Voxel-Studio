@@ -113,6 +113,7 @@ test('1. Workspace exposes all 5 workflow categories and maps every ToolId clean
     'merge',
     'duplicate',
     'mirror',
+    'random_brush',
   ];
 
   for (const tool of allTools) {
@@ -194,6 +195,7 @@ test('4. Tool help registry covers all tools & key technical terms with valid tu
     'merge',
     'duplicate',
     'mirror',
+    'random_brush',
     'paint',
     'eyedropper',
     'cell_paint',

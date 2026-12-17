@@ -9,7 +9,8 @@ export type ToolId =
   | 'subdivide'
   | 'merge'
   | 'duplicate'
-  | 'mirror';
+  | 'mirror'
+  | 'random_brush';
 
 export type CameraPreset = 'iso' | 'front' | 'right' | 'top';
 export type CameraProjectionMode = 'perspective' | 'orthographic';
@@ -436,4 +437,189 @@ export interface ImageExportOptions {
   spritesheetFrames: number;
   quality: number;
   includeHelpers: boolean;
+}
+
+export type RandomBrushOperationId =
+  | 'place'
+  | 'remove'
+  | 'paint'
+  | (string & {});
+
+export type RandomBrushUnitMode = 'world' | 'screen';
+export type RandomBrushStrokeMode = 'click' | 'continuous';
+export type RandomBrushApplyMode = 'immediate' | 'confirm';
+export type RandomBrushSurfaceMode = 'surface' | 'volumetric';
+
+export type RandomBrushDistributionPattern =
+  | 'uniform'
+  | 'concentrated'
+  | 'dispersed'
+  | 'clustered'
+  | 'organic'
+  | 'directional';
+
+export type RandomBrushPlaceSourceMode =
+  | 'selected_block'
+  | 'favorite_blocks'
+  | 'random_dimensions';
+
+export type RandomBrushRemoveSizePreference = 'any' | 'smaller' | 'larger';
+export type RandomBrushRemoveDepthMode = 'surface' | 'volumetric';
+
+export type RandomBrushPaintTargetScope = 'block' | 'face' | 'cell';
+export type RandomBrushPaintColorSource =
+  | 'palette'
+  | 'favorites'
+  | 'custom_list'
+  | 'base_variation'
+  | 'material_set';
+
+export interface FavoriteBrushBlockTemplate {
+  id: string;
+  name: string;
+  w: number;
+  h: number;
+  d: number;
+  color: string;
+  materialId: string;
+}
+
+export interface RandomBrushPlaceSettings {
+  sourceMode: RandomBrushPlaceSourceMode;
+  minCount: number;
+  maxCount: number;
+  minW: number;
+  maxW: number;
+  minH: number;
+  maxH: number;
+  minD: number;
+  maxD: number;
+  randomRotation: boolean;
+  maxRotationDeg: number;
+  minSpacing: number;
+  placementProbability: number;
+  allowOverlap: boolean;
+}
+
+export interface RandomBrushRemoveSettings {
+  removalProbability: number;
+  minCount: number;
+  maxCount: number;
+  sizePreference: RandomBrushRemoveSizePreference;
+  depthMode: RandomBrushRemoveDepthMode;
+  maxDepth: number;
+  preserveMaterials: string[];
+}
+
+export interface RandomBrushPaintSettings {
+  targetScope: RandomBrushPaintTargetScope;
+  colorSource: RandomBrushPaintColorSource;
+  customColors: string[];
+  baseColor: string;
+  variationCount: number;
+  variationIntensity: number;
+  satMin: number;
+  satMax: number;
+  lightMin: number;
+  lightMax: number;
+  hueJitter: number;
+  varyMaterial: boolean;
+  allowedMaterials: string[];
+}
+
+export interface RandomBrushFilters {
+  selectedBlocksOnly: boolean;
+  allowedMaterials: string[];
+  allowedColors: string[];
+  visibleFacesOnly: boolean;
+  upwardFacesOnly: boolean;
+  minBlockDim: number | null;
+  maxBlockDim: number | null;
+  ignoreLocked: boolean;
+  ignoredGroupIds: string[];
+}
+
+export interface RandomBrushSymmetry {
+  mirrorX: boolean;
+  mirrorY: boolean;
+  mirrorZ: boolean;
+  center: Vector3Tuple;
+}
+
+export interface RandomBrushSettings {
+  operation: RandomBrushOperationId;
+  radius: number;
+  unitMode: RandomBrushUnitMode;
+  intensity: number;
+  density: number;
+  strokeMode: RandomBrushStrokeMode;
+  strokeSpacing: number;
+  strokeFrequencyMs: number;
+  applyMode: RandomBrushApplyMode;
+  surfaceMode: RandomBrushSurfaceMode;
+  distribution: RandomBrushDistributionPattern;
+  distributionIntensity: number;
+  directionalAngleDeg: number;
+  seed: number;
+  lockSeed: boolean;
+  place: RandomBrushPlaceSettings;
+  remove: RandomBrushRemoveSettings;
+  paint: RandomBrushPaintSettings;
+  filters: RandomBrushFilters;
+  symmetry: RandomBrushSymmetry;
+}
+
+export interface RandomBrushHitContext {
+  worldPoint: Vector3Tuple;
+  faceNormal: Vector3Tuple;
+  hitCell: VoxelCoord;
+  blockId: string | null;
+  faceId: BlockFaceId | null;
+  isGround: boolean;
+  effectiveRadius?: number;
+}
+
+export interface RandomBrushPlannedFacePaint {
+  blockId: string;
+  face: BlockFaceId;
+  color?: string;
+  materialId?: string;
+  worldCenter: Vector3Tuple;
+  normal: Vector3Tuple;
+  size: { u: number; v: number };
+}
+
+export interface RandomBrushPlannedCellPaint {
+  blockId: string;
+  face: BlockFaceId;
+  col: number;
+  row: number;
+  cols: number;
+  rows: number;
+  color: string;
+  materialId: string;
+  worldCenter: Vector3Tuple;
+  normal: Vector3Tuple;
+  cellWidth: number;
+  cellHeight: number;
+}
+
+export interface RandomBrushPlannedBlockPaint {
+  blockId: string;
+  color: string;
+  materialId: string;
+}
+
+export interface RandomBrushPlan {
+  operation: RandomBrushOperationId;
+  seedUsed: number;
+  effectiveRadius: number;
+  anchorPoint: Vector3Tuple;
+  anchorNormal: Vector3Tuple;
+  addBlocks: VoxelBlock[];
+  removeBlockIds: string[];
+  paintBlocks: RandomBrushPlannedBlockPaint[];
+  paintFaces: RandomBrushPlannedFacePaint[];
+  paintCells: RandomBrushPlannedCellPaint[];
+  touchedTargetKeys: string[];
 }
