@@ -226,6 +226,9 @@ import {
   type RenderedImageResult,
 } from '../export/imageExporter';
 import type { TutorialActionEvent } from '../tutorial/types';
+import type { AiApplyMode, AiGeneratedVoxelResult } from '../ai/types';
+import { filterAiResultByGroups } from '../ai/voxelBlueprintCompiler';
+import { mergeAiResultIntoScene } from '../ai/applyAiResult';
 
 export interface UseVoxelEditorOptions {
   onTutorialEvent?: (event: TutorialActionEvent) => void;
@@ -5985,6 +5988,189 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     }
   }, [assetType, blockMap, projectName, symmetryX]);
 
+  const createCurrentBackupSnapshot = useCallback(
+    (suffixLabel = '(Backup antes do AI Lab)') => {
+      if (blockMap.size === 0) return;
+      const skel =
+        components.length > 0 ? buildSkeletonFromComponents(components) : null;
+      const backup = buildMfsProject({
+        projectId: generateProjectId(),
+        projectName: `${projectName.trim() || 'Ativo'} ${suffixLabel}`,
+        assetType,
+        voxelUnit,
+        spatialUnit,
+        createdAt: new Date().toISOString(),
+        transform,
+        voxels: blockMap,
+        symmetryX,
+        groups,
+        layers,
+        materials,
+        anchors,
+        joints: skel?.joints,
+        skeleton: skel?.skeleton,
+        entity: currentEntityPayload(),
+        baseBodies,
+        categoryData,
+        existingMetadata: projectMetadata,
+      });
+      const updatedList = saveProjectToLocalStorage(backup);
+      setSavedProjects(updatedList);
+    },
+    [
+      anchors,
+      assetType,
+      baseBodies,
+      blockMap,
+      categoryData,
+      components,
+      currentEntityPayload,
+      groups,
+      layers,
+      materials,
+      projectMetadata,
+      projectName,
+      spatialUnit,
+      symmetryX,
+      transform,
+      voxelUnit,
+    ],
+  );
+
+  const applyAiVoxelResult = useCallback(
+    (
+      result: AiGeneratedVoxelResult,
+      mode: AiApplyMode,
+      selectedGroupIds?: string[],
+    ) => {
+      if (mode === 'new_project') {
+        createCurrentBackupSnapshot();
+        const filtered =
+          selectedGroupIds && selectedGroupIds.length > 0
+            ? filterAiResultByGroups(result, selectedGroupIds)
+            : null;
+        if (filtered) {
+          const nextProj = buildMfsProject({
+            projectId: generateProjectId(),
+            projectName: result.project.projectName,
+            assetType: result.project.assetType,
+            voxelUnit: result.project.voxelUnit,
+            spatialUnit: result.project.spatialUnit,
+            createdAt: new Date().toISOString(),
+            voxels: createBlockMapFromList(filtered.blocks),
+            symmetryX: result.project.metadata.symmetryX,
+            groups: filtered.groups,
+            materials: result.materials,
+            anchors: filtered.anchors,
+            existingMetadata: result.project.metadata,
+          });
+          loadProjectData(nextProj, 'AI Lab');
+        } else {
+          loadProjectData(result.project, 'AI Lab');
+        }
+        return;
+      }
+
+      if (mode === 'replace_with_backup') {
+        createCurrentBackupSnapshot();
+        const filtered =
+          selectedGroupIds && selectedGroupIds.length > 0
+            ? filterAiResultByGroups(result, selectedGroupIds)
+            : {
+                blocks: result.blocks,
+                groups: result.groups,
+                materials: result.materials,
+                anchors: result.anchors,
+              };
+        const nextMap = createBlockMapFromList(
+          filtered.blocks.map((b) => ({
+            ...b,
+            id: generateBlockId(),
+            layerId: activeLayerId,
+          })),
+        );
+        const nextMats = [...materials];
+        const existingMatIds = new Set(nextMats.map((m) => m.id));
+        for (const m of filtered.materials) {
+          if (!existingMatIds.has(m.id)) {
+            existingMatIds.add(m.id);
+            nextMats.push({ ...m });
+          }
+        }
+        const nextGroups = filtered.groups.map((g) => ({
+          ...g,
+          layerId: activeLayerId,
+        }));
+        const allNewIds = Array.from(nextMap.keys());
+        commitSceneMutation(
+          nextMap,
+          nextGroups,
+          layers,
+          nextMats,
+          allNewIds,
+          undefined,
+          filtered.anchors,
+          [],
+        );
+        notifyStatus(
+          `Modelo AI Lab aplicado (${allNewIds.length} blocos). Cópia de segurança salva localmente e Ctrl+Z disponível.`,
+        );
+        window.setTimeout(() => engineRef.current?.frameModel(), 40);
+        return;
+      }
+
+      // mode === 'merge_into_scene'
+      const merged = mergeAiResultIntoScene({
+        existingBlocks: blockMap,
+        existingGroups: groups,
+        existingMaterials: materials,
+        existingAnchors: anchors,
+        activeLayerId,
+        result,
+        selectedGroupIds,
+      });
+
+      if (merged.importedBlockIds.length === 0) {
+        notifyError(
+          'Não foi possível mesclar blocos sem colisão nos limites atuais do workspace.',
+        );
+        return;
+      }
+
+      commitSceneMutation(
+        merged.nextMap,
+        merged.nextGroups,
+        layers,
+        merged.nextMaterials,
+        merged.importedBlockIds,
+        undefined,
+        merged.nextAnchors,
+        [],
+      );
+      const offsetNote =
+        merged.offsetApplied.x !== 0 || merged.offsetApplied.z !== 0
+          ? ` (deslocado em X=${merged.offsetApplied.x}, Z=${merged.offsetApplied.z} para evitar sobreposição)`
+          : '';
+      notifyStatus(
+        `${merged.importedBlockIds.length} blocos do AI Lab mesclados à cena${offsetNote}.`,
+      );
+      window.setTimeout(() => engineRef.current?.frameModel(), 40);
+    },
+    [
+      activeLayerId,
+      anchors,
+      blockMap,
+      commitSceneMutation,
+      createCurrentBackupSnapshot,
+      groups,
+      layers,
+      loadProjectData,
+      materials,
+      notifyError,
+      notifyStatus,
+    ],
+  );
+
   // Global Keyboard Shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -6577,5 +6763,6 @@ export function useVoxelEditor(options?: UseVoxelEditorOptions) {
     analysisResult,
     analysisError,
     analyzeModel,
+    applyAiVoxelResult,
   };
 }

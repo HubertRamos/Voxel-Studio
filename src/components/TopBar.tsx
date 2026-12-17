@@ -5,6 +5,7 @@ import {
   Box,
   ChevronDown,
   CopyPlus,
+  Cpu,
   Download,
   FilePlus2,
   FolderOpen,
@@ -53,6 +54,10 @@ interface TopBarProps {
   swapSidePanels: boolean;
   onToggleSwapSidePanels: () => void;
   onResetLayout: () => void;
+  aiLabOpen?: boolean;
+  aiLabProcessingCount?: number;
+  aiLabReadyCount?: number;
+  onToggleAiLab: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -83,6 +88,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   swapSidePanels,
   onToggleSwapSidePanels,
   onResetLayout,
+  aiLabOpen = false,
+  aiLabProcessingCount = 0,
+  aiLabReadyCount = 0,
+  onToggleAiLab,
 }) => {
   const [openMenu, setOpenMenu] = useState<'none' | 'file' | 'layout'>('none');
   const menusRef = useRef<HTMLDivElement | null>(null);
@@ -508,6 +517,27 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <PackageOpen className="w-3.5 h-3.5" />
           <span>Exportar</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleAiLab}
+          data-testid="btn-open-ai-lab"
+          aria-pressed={aiLabOpen}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400 ${
+            aiLabOpen
+              ? 'bg-amber-500/20 text-amber-200 border-amber-400/60'
+              : 'text-slate-200 bg-[#1b202b] hover:bg-[#232937] border-[#2a3242]'
+          }`}
+          title="Abrir AI LAB (ferramentas de geração e análise 3D por IA)"
+        >
+          <Cpu className="w-3.5 h-3.5 text-amber-300" />
+          <span>AI Lab</span>
+          {aiLabProcessingCount > 0 ? (
+            <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+          ) : aiLabReadyCount > 0 ? (
+            <span className="w-2 h-2 rounded-full bg-emerald-400" />
+          ) : null}
         </button>
 
         <button

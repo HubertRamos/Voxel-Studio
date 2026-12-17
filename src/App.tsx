@@ -12,6 +12,8 @@ import { LearningCenterModal } from './components/LearningCenterModal';
 import { WelcomeStartModal } from './components/WelcomeStartModal';
 import { TutorialGuidePanel } from './components/TutorialGuidePanel';
 import { TutorialSpotlightLayer } from './components/TutorialSpotlightLayer';
+import { AiLabDrawer } from './components/AiLabDrawer';
+import { useAiLab } from './ai/useAiLab';
 import {
   getComponentDisplayName,
   resolveBlockJointComponentId,
@@ -43,6 +45,7 @@ export default function App() {
   const editor = useVoxelEditor({
     onTutorialEvent: (ev) => tutorialSinkRef.current(ev),
   });
+  const aiLab = useAiLab();
 
   const [workspacePrefs, setWorkspacePrefs] = useState<WorkspaceLayoutPrefs>(() =>
     loadWorkspacePrefs(),
@@ -741,6 +744,17 @@ export default function App() {
         swapSidePanels={workspacePrefs.swapSidePanels}
         onToggleSwapSidePanels={handleToggleSwapPanels}
         onResetLayout={handleResetLayout}
+        aiLabOpen={aiLab.isOpen}
+        aiLabProcessingCount={aiLab.activeProcessingCount}
+        aiLabReadyCount={aiLab.readyCount}
+        onToggleAiLab={() => {
+          if (aiLab.isOpen) {
+            if (aiLab.isMinimized) aiLab.setIsMinimized(false);
+            else aiLab.closeAiLab();
+          } else {
+            aiLab.openAiLab();
+          }
+        }}
       />
 
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -869,6 +883,41 @@ export default function App() {
       {showFloatingGuide && !tutorial.learningModalVisible && (
         <TutorialSpotlightLayer target={activeEval?.highlightTarget ?? null} />
       )}
+
+      <AiLabDrawer
+        isOpen={aiLab.isOpen}
+        isMinimized={aiLab.isMinimized}
+        onClose={aiLab.closeAiLab}
+        onToggleMinimize={aiLab.toggleMinimized}
+        activeCategory={aiLab.activeCategory}
+        onSelectCategory={aiLab.setActiveCategory}
+        providerStatus={aiLab.providerStatus}
+        statusLoading={aiLab.statusLoading}
+        statusError={aiLab.statusError}
+        onRefreshStatus={aiLab.refreshProviderStatus}
+        tasks={aiLab.tasks}
+        selectedTask={aiLab.selectedTask}
+        onSelectTask={aiLab.setSelectedTaskId}
+        onStartTextToVoxel={aiLab.startTextToVoxelTask}
+        onCancelTask={aiLab.cancelTask}
+        onRemoveTask={aiLab.removeTask}
+        onApplyResult={editor.applyAiVoxelResult}
+        currentBlockCount={editor.blockCount}
+        currentUnitVolume={editor.totalUnitVolume}
+        currentUniqueColors={editor.uniqueColorsCount}
+        currentBounds={editor.modelBounds}
+        currentSelectedCount={editor.selectedIds.length}
+        spatialUnit={editor.spatialUnit}
+        activePaletteColors={
+          editor.colorStudio.palettes.find(
+            (p) => p.id === editor.colorStudio.activePaletteId,
+          )?.colors ?? []
+        }
+        analyzing={editor.analyzing}
+        analysisResult={editor.analysisResult}
+        analysisError={editor.analysisError}
+        onAnalyzeModel={editor.analyzeModel}
+      />
     </div>
   );
 }
